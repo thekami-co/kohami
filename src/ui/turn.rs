@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::Message;
 
 impl Kohami {
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -69,12 +70,14 @@ impl Kohami {
         self.next_turn += 1;
         let id = self.next_turn;
         let cancel = CancellationToken::new();
-        let images: Vec<_> = if revision.is_some() {
-            view.attachments.iter().map(|a| a.png.clone()).collect()
+        let (images, submitted_attachments) = if revision.is_some() {
+            view.attachments
+                .iter()
+                .map(|a| (a.png.clone(), a.thumb.clone()))
+                .unzip()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        let count = images.len();
         let request = chat::Request {
             page,
             id,
@@ -108,7 +111,7 @@ impl Kohami {
             origin,
             submitted: text,
             revision,
-            attachment_count: count,
+            submitted_attachments,
             cancel,
             approval: None,
             activities: Vec::new(),
@@ -157,21 +160,19 @@ impl Kohami {
                 omitted,
             } => {
                 active.answer = Some(answer);
+                let submitted_attachments = std::mem::take(&mut active.submitted_attachments);
                 if let Some(v) = self.chats.get_mut(&page) {
                     if let Some(retry) = active.retry {
-                        if let Some(index) = v.rows.iter().position(|r| r.message.id == retry) {
-                            v.rows.remove(index);
-                            v.list.splice(index..index + 1, 0);
-                        }
+                        v.remove_message(retry);
                     } else {
                         v.append(Message {
                             id: user,
                             role: "user".into(),
-                            content: active.submitted.clone(),
+                            content: std::mem::take(&mut active.submitted),
                             origin: active.origin.into(),
                             status: "complete".into(),
                             model: Some(active.model.clone()),
-                            has_images: active.attachment_count > 0,
+                            has_images: !submitted_attachments.is_empty(),
                         });
                     }
                     v.append(Message {
@@ -187,8 +188,7 @@ impl Kohami {
                         omitted.then(|| "Earlier turns are outside this model's context.".into());
                     v.skill = None;
                     if let Some(revision) = active.revision {
-                        v.attachments
-                            .drain(..active.attachment_count.min(v.attachments.len()));
+                        v.remove_submitted_attachments(&submitted_attachments);
                         if v.revision == revision {
                             v.draft.clear();
                             if page == self.page {

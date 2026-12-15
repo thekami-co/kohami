@@ -398,11 +398,13 @@ pub fn new_page(c: &mut Connection, current: i64, reuse: bool) -> Result<i64> {
 pub fn rename_page(c: &mut Connection, id: i64, title: &str) -> Result<()> {
     let title = title.trim();
     ensure!(!title.is_empty(), "Enter a chat title");
-    let count = c.execute(
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let count = tx.execute(
         "UPDATE pages SET title=?2, title_fixed=1, updated_at=?3 WHERE id=?1",
-        params![id, title, page_activity(c)?],
+        params![id, title, page_activity(&tx)?],
     )?;
     ensure!(count == 1, "This chat no longer exists");
+    tx.commit()?;
     Ok(())
 }
 
@@ -733,34 +735,38 @@ pub fn images(c: &Connection, message: i64) -> Result<Vec<Vec<u8>>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn history_messages(
+pub(crate) struct HistoryExchange {
+    pub user_id: i64,
+    pub user_text: String,
+    pub assistant_text: String,
+    pub image_count: usize,
+}
+
+pub(crate) fn history_exchanges(
     c: &Connection,
     page: i64,
     before: i64,
     limit: usize,
-) -> Result<Vec<(Message, Message)>> {
+) -> Result<Vec<HistoryExchange>> {
     let mut stmt = c.prepare_cached(
-        "SELECT u.id, u.role, u.content, u.origin, u.status, u.model, u.has_images,
-                a.id, a.role, a.content, a.origin, a.status, a.model, a.has_images
-         FROM visible_messages a JOIN visible_messages u ON a.reply_to=u.id
+        "SELECT u.id, u.content, a.content,
+                (SELECT count(*) FROM images i WHERE i.message_id=u.id)
+         FROM messages a JOIN messages u ON a.reply_to=u.id
          WHERE a.page_id=?1 AND a.id<?2 AND a.role='assistant' AND a.status='complete'
          ORDER BY a.id DESC LIMIT ?3",
     )?;
-    let mut pairs = stmt
+    let mut exchanges = stmt
         .query_map(params![page, before, i64::try_from(limit)?], |r| {
-            Ok((row_message(r, 0)?, row_message(r, 7)?))
+            Ok(HistoryExchange {
+                user_id: r.get(0)?,
+                user_text: r.get(1)?,
+                assistant_text: r.get(2)?,
+                image_count: r.get(3)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    pairs.reverse();
-    Ok(pairs)
-}
-
-pub fn image_count(c: &mut Connection, message: i64) -> Result<usize> {
-    Ok(c.query_row(
-        "SELECT count(*) FROM images WHERE message_id=?1",
-        [message],
-        |r| r.get(0),
-    )?)
+    exchanges.reverse();
+    Ok(exchanges)
 }
 
 pub fn history_has_images(c: &mut Connection, page: i64, before: i64) -> Result<bool> {

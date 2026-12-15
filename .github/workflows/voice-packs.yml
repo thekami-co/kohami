@@ -64,9 +64,12 @@ jobs:
           pattern: kohami-voice-*
           merge-multiple: true
           path: pack-release
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.13.7'
       - name: Publish tested packs and their application catalog
         shell: bash
         run: |
-          python3 voice/build_pack.py catalog --repo "$GITHUB_REPOSITORY" --tag "$VOICE_TAG" --out pack-release/assets.json pack-release/kohami-voice-*.json
+          uv run --no-project --python 3.12.14 --managed-python python voice/build_pack.py catalog --repo "$GITHUB_REPOSITORY" --tag "$VOICE_TAG" --out pack-release/assets.json pack-release/kohami-voice-*.json
           gh release create "$VOICE_TAG" pack-release/*.zip.* pack-release/assets.json --target "$GITHUB_SHA" --draft --title "Kohami voice runtimes $VOICE_TAG" --notes 'GPU RVC speech runtimes for supported NVIDIA (CUDA 12.8) and AMD (ROCm 6.4 on Linux; Windows 11 with AMD Software 26.2.2 or later) hardware on x86-64. Bundle the attached assets.json as voice/assets.json before building a desktop release. No personal voice models are included.'
           gh release edit "$VOICE_TAG" --draft=false

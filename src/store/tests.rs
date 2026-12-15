@@ -174,25 +174,34 @@ fn retry_replaces_only_the_latest_unfinished_answer_and_context_has_no_duplicate
     assert!(replacement > failed);
     assert!(finish(&mut c, failed, "late".into(), "complete".into()).is_err());
     assert!(search(&mut c, "obsolete")?.is_empty());
-    let past = history_messages(&c, id, user, 10)?;
+    let past = history_exchanges(&c, id, user, 10)?;
     assert_eq!(
-        past.iter().map(|(_, answer)| answer.id).collect::<Vec<_>>(),
-        [previous]
+        past.iter()
+            .map(|pair| (pair.user_text.as_str(), pair.assistant_text.as_str()))
+            .collect::<Vec<_>>(),
+        [("earlier", "earlier response")]
     );
     complete(&mut c, replacement, "final response")?;
-    let past = history_messages(&c, id, replacement + 1, 1)?;
-    assert_eq!(past[0].0.id, user);
-    assert_eq!(past[0].1.model.as_deref(), Some("new-model"));
-    assert_eq!(image_count(&mut c, user)?, 2);
-    assert_eq!(images(&c, user)?, [vec![2], vec![1]]);
+    let past = history_exchanges(&c, id, replacement + 1, 1)?;
+    let [pair] = past.as_slice() else {
+        panic!("Expected only the latest completed exchange");
+    };
+    assert_eq!(pair.user_text, "image question");
+    assert_eq!(pair.assistant_text, "final response");
+    assert_eq!(pair.image_count, 2);
+    assert_eq!(images(&c, pair.user_id)?, [vec![2], vec![1]]);
     assert!(history_has_images(&mut c, id, replacement + 1)?);
+    let chat = page(&mut c, id)?;
     assert_eq!(
-        page(&mut c, id)?
-            .messages
+        chat.messages
             .iter()
             .filter(|m| m.content == "image question")
             .count(),
         1
+    );
+    assert_eq!(
+        chat.messages.last().unwrap().model.as_deref(),
+        Some("new-model")
     );
     Ok(())
 }

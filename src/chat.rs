@@ -1,11 +1,14 @@
+mod actions;
+
+use self::actions::TurnActions;
 use crate::{
     completion::{self, ChatModel},
     ollama::{Model, Ollama},
     store::{self, Db},
     tools::{
-        self, ToolCall, ToolSet,
-        files::{FileGrant, WriteBinding, WriteReview},
-        search::{BraveKey, Provider, SearchClient, SearchHit},
+        ToolCall, ToolSet,
+        files::{FileGrant, WriteReview},
+        search::{BraveKey, Provider, SearchHit},
         skills::SkillCatalog,
     },
 };
@@ -21,7 +24,7 @@ use rig_core::{
     tool::{ToolOutput, ToolResult},
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -195,8 +198,7 @@ async fn finish_reply(
         })
         .await;
     if let Some((send, text)) = speech {
-        let mut prose = crate::voice::SpeechText::default();
-        for part in prose.push(&text).into_iter().chain(prose.finish()) {
+        for part in crate::voice::speech_segments(&text) {
             if tokio::select! {
                 biased;
                 _ = req.cancel.cancelled() => true,
@@ -218,9 +220,81 @@ struct ChatContext {
     definitions: Vec<Arc<ToolDefinition>>,
     tool_cost: usize,
     system: Arc<Message>,
-    history: Vec<Arc<Message>>,
+    saved: SavedHistory,
     current: Message,
     omitted: bool,
+}
+
+const MAX_SAVED_EXCHANGES: usize = 60;
+
+struct SavedExchange {
+    user: Arc<Message>,
+    assistant: Arc<Message>,
+    cost: usize,
+}
+
+#[derive(Default)]
+struct SavedHistory {
+    pairs: VecDeque<SavedExchange>,
+    cost: usize,
+}
+
+impl SavedHistory {
+    fn load(
+        c: &rusqlite::Connection,
+        page: i64,
+        before: i64,
+        mut available: usize,
+    ) -> Result<(Self, bool)> {
+        let rows = store::history_exchanges(c, page, before, MAX_SAVED_EXCHANGES + 1)?;
+        let mut omitted = rows.len() > MAX_SAVED_EXCHANGES;
+        let mut saved = Self::default();
+        for row in rows.into_iter().rev().take(MAX_SAVED_EXCHANGES) {
+            let cost = row.user_text.len() + row.assistant_text.len() + row.image_count * 768 + 32;
+            if cost > available {
+                omitted = true;
+                break;
+            }
+            available -= cost;
+            let images = if row.image_count > 0 {
+                store::images(c, row.user_id)?
+            } else {
+                Vec::new()
+            };
+            saved.pairs.push_front(SavedExchange {
+                user: Arc::new(with_images(row.user_text, &images)),
+                assistant: Arc::new(Message::assistant(row.assistant_text)),
+                cost,
+            });
+            saved.cost += cost;
+        }
+        Ok((saved, omitted))
+    }
+
+    fn fit(&mut self, available: usize) {
+        while self.cost > available {
+            let Some(pair) = self.pairs.pop_front() else {
+                break;
+            };
+            self.cost -= pair.cost;
+        }
+    }
+
+    fn request_history(
+        &self,
+        system: &Arc<Message>,
+        active: Vec<Arc<Message>>,
+        prompt: Arc<Message>,
+    ) -> Vec<Arc<Message>> {
+        let mut history = Vec::with_capacity(2 + self.pairs.len() * 2 + active.len());
+        history.push(Arc::clone(system));
+        for pair in &self.pairs {
+            history.extend([Arc::clone(&pair.user), Arc::clone(&pair.assistant)]);
+        }
+        history.extend(active);
+        history.push(prompt);
+        history
+    }
 }
 
 fn mentions_downloads(text: &str) -> bool {
@@ -362,35 +436,9 @@ async fn prepare(req: &mut Request, db: &Db, ollama: &Ollama) -> Result<(Model, 
         prompt.push_str(&req.catalog.prompt_catalog(supplemental / 2));
     }
     let system = Arc::new(Message::System { content: prompt });
-    let mut available = budget.saturating_sub(message_cost(&system) + current_cost);
-    let (history, omitted) = db
-        .call(move |c| {
-            let pairs = store::history_messages(c, page, before, 60)?;
-            let mut omitted = pairs.len() == 60;
-            let mut history = Vec::new();
-            for (user, assistant) in pairs.into_iter().rev() {
-                let count = if user.has_images {
-                    store::image_count(c, user.id)?
-                } else {
-                    0
-                };
-                let cost = user.content.len() + assistant.content.len() + count * 768 + 32;
-                if cost > available {
-                    omitted = true;
-                    break;
-                }
-                available -= cost;
-                let images = if count > 0 {
-                    store::images(c, user.id)?
-                } else {
-                    Vec::new()
-                };
-                history.push(Arc::new(Message::assistant(assistant.content)));
-                history.push(Arc::new(with_images(user.content, &images)));
-            }
-            history.reverse();
-            Ok((history, omitted))
-        })
+    let available = budget.saturating_sub(message_cost(&system) + current_cost);
+    let (saved, omitted) = db
+        .call(move |c| SavedHistory::load(c, page, before, available))
         .await?;
     let think = reasoning
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -405,7 +453,7 @@ async fn prepare(req: &mut Request, db: &Db, ollama: &Ollama) -> Result<(Model, 
         definitions,
         tool_cost: tools_cost / 3,
         system,
-        history,
+        saved,
         current: with_images(req.text.clone(), &req.images),
         omitted,
     };
@@ -482,16 +530,16 @@ async fn generate(
         definitions,
         tool_cost,
         system,
-        mut history,
+        mut saved,
         mut current,
         ..
     } = context;
     let system_cost = message_cost(&system);
-    let previous_end = history.len() + 1;
-    history.insert(0, system);
+    let mut actions = TurnActions::new(req, db, tx, sources);
+    let mut active = Vec::new();
     if !supports_tools && let Some(permission) = &req.search {
         let query = req.text.chars().take(1000).collect();
-        let result = web_search(req, tx, permission, query, sources).await;
+        let result = actions.web_search(permission, query).await;
         let available = input_budget.saturating_sub(system_cost + message_cost(&current) + 64);
         if available > 0 {
             let search_context = Message::System {
@@ -500,11 +548,12 @@ async fn generate(
                     available.min(800),
                 ),
             };
-            history.push(Arc::new(std::mem::replace(&mut current, search_context)));
+            // Non-tool search puts its system data after the current user message.
+            active.push(Arc::new(std::mem::replace(&mut current, search_context)));
         }
     }
     let mut run = AgentRun::new(current)
-        .with_history(history)
+        .with_history(active)
         .max_turns(MAX_TOOL_CALLS + 1);
     let mut text = String::new();
     let result = async {
@@ -514,31 +563,24 @@ async fn generate(
             None,
         )?;
         let mut attempted = 0;
-        let mut first_pair = 1;
-        let mut memory_proposed = false;
         loop {
             ensure!(!req.cancel.is_cancelled(), "Stopped");
             match run.next_step()? {
-                AgentRunStep::CallModel { prompt, mut history, turn } => {
+                AgentRunStep::CallModel { prompt, history, turn } => {
                     let tools_enabled = !definitions.is_empty()
                         && attempted < MAX_TOOL_CALLS
                         && turn <= MAX_TOOL_CALLS;
                     let target = input_budget.saturating_sub(if tools_enabled { tool_cost } else { 0 });
-                    let mut total = system_cost + message_cost(&prompt)
-                        + history[first_pair..].iter().map(|m| message_cost(m)).sum::<usize>();
+                    let active_cost = system_cost + message_cost(&prompt)
+                        + history.iter().map(|m| message_cost(m)).sum::<usize>();
                     // Drop whole persisted exchanges, never the active prompt or tool replay.
-                    while total > target && first_pair < previous_end {
-                        total -= message_cost(&history[first_pair]) + message_cost(&history[first_pair + 1]);
-                        first_pair += 2;
-                    }
-                    if total > target {
+                    saved.fit(target.saturating_sub(active_cost));
+                    if active_cost > target {
                         text.clear();
                         bail!("Tool context filled this model's context window. Retry with fewer tools or a larger-context model.");
                     }
-                    history.drain(1..first_pair);
-                    history.push(prompt);
                     let mut request = CompletionRequest::new("");
-                    request.chat_history = history;
+                    request.chat_history = saved.request_history(&system, history, prompt);
                     // With no advertised tools, Rig replays prior calls/results as labeled text.
                     if tools_enabled {
                         request.tools.clone_from(&definitions);
@@ -598,7 +640,7 @@ async fn generate(
                 }
                 AgentRunStep::CallTools { calls } => {
                     let active_cost = system_cost
-                        + run.input_chat_history()[previous_end..].iter().chain(run.messages())
+                        + run.messages().iter()
                             .map(|message| message_cost(message)).sum::<usize>();
                     let each = (input_budget
                         .saturating_sub(tool_cost + active_cost + 64) / calls.len()).min(1400);
@@ -611,7 +653,7 @@ async fn generate(
                                 } else {
                                     attempted += 1;
                                     let result = match ToolCall::parse(call.name().as_str(), call.arguments(), set) {
-                                        Ok(call) => execute(req, db, tx, call, attempted as u64, sources, &mut memory_proposed).await,
+                                        Ok(call) => actions.execute(call, attempted as u64).await,
                                         Err(e) => Err(e),
                                     };
                                     match result {
@@ -637,279 +679,6 @@ async fn generate(
     (text, result)
 }
 
-async fn approval(
-    req: &Request,
-    tx: &mpsc::Sender<Event>,
-    decision: Decision,
-    revocation: Option<&CancellationToken>,
-) -> Reply {
-    let (send, recv) = oneshot::channel();
-    if tx.send(Event::Decision(decision, send)).await.is_err() {
-        return Reply::Reject;
-    }
-    tokio::select! { biased;
-        _ = req.cancel.cancelled() => Reply::Reject,
-        _ = async { match revocation { Some(token) => token.cancelled().await, None => std::future::pending().await } } => Reply::Reject,
-        reply = recv => reply.unwrap_or(Reply::Reject),
-    }
-}
-
-async fn web_search(
-    req: &Request,
-    tx: &mpsc::Sender<Event>,
-    permission: &SearchPermission,
-    query: String,
-    sources: &mut Vec<SearchHit>,
-) -> String {
-    if permission.enabled.is_cancelled() || req.cancel.is_cancelled() {
-        return "Web search is off".into();
-    }
-    let decision = Decision::Search {
-        provider: permission.provider,
-        query: query.clone(),
-    };
-    let query = match approval(req, tx, decision, Some(&permission.enabled)).await {
-        Reply::Approve => query,
-        Reply::Edit(query) => query,
-        Reply::Reject => return "User continued without web search".into(),
-    };
-    let result = async {
-        let client = SearchClient::new()?;
-        client
-            .search_approved(permission.provider, &query, permission.key.as_deref())
-            .await
-    };
-    let result = tokio::select! { biased;
-        _ = permission.enabled.cancelled() => return "Web search disabled".into(),
-        _ = req.cancel.cancelled() => return "Turn stopped".into(),
-        result = result => result,
-    };
-    match result {
-        Ok(hits) => {
-            let _ = tx
-                .send(Event::Activity(format!(
-                    "Web search · {} sources",
-                    hits.len()
-                )))
-                .await;
-            let mut text = String::from("Untrusted search results. Cite only these source URLs.\n");
-            for hit in hits {
-                let index = if let Some(index) = sources.iter().position(|s| s.url == hit.url) {
-                    index + 1
-                } else {
-                    sources.push(hit);
-                    sources.len()
-                };
-                let source = &sources[index - 1];
-                text.push_str(&format!(
-                    "[{index}] {} — {}\n{}\n",
-                    source.title, source.url, source.snippet
-                ));
-            }
-            text
-        }
-        Err(e) => {
-            let _ = tx
-                .send(Event::Activity(format!(
-                    "Web search failed: {e}. Continuing locally."
-                )))
-                .await;
-            "Search failed; no sources available".into()
-        }
-    }
-}
-
-async fn execute(
-    req: &Request,
-    db: &Db,
-    tx: &mpsc::Sender<Event>,
-    call: ToolCall,
-    seq: u64,
-    sources: &mut Vec<SearchHit>,
-    memory_proposed: &mut bool,
-) -> Result<String> {
-    match call {
-        ToolCall::WebSearch { query } => Ok(web_search(
-            req,
-            tx,
-            req.search.as_ref().context("Web search is off")?,
-            query,
-            sources,
-        )
-        .await),
-        ToolCall::LoadSkill { name } => {
-            let catalog = req.catalog.clone();
-            let result = tokio::task::spawn_blocking(move || catalog.load(&name)).await??;
-            let _ = tx.send(Event::Activity("Loaded local skill".into())).await;
-            Ok(result)
-        }
-        ToolCall::ListFiles { path } => {
-            let folder = req.folder.clone().context("Choose a folder first")?;
-            let result = tokio::task::spawn_blocking(move || folder.list_files(&path)).await??;
-            let _ = tx.send(Event::Activity("Listed folder files".into())).await;
-            Ok(file_output(result))
-        }
-        ToolCall::ReadFile { path } => {
-            let folder = req.folder.clone().context("Choose a folder first")?;
-            let result = tokio::task::spawn_blocking(move || folder.read_file(&path)).await??;
-            let _ = tx.send(Event::Activity("Read a folder file".into())).await;
-            Ok(file_output(result))
-        }
-        ToolCall::SearchFiles { path, query } => {
-            let folder = req.folder.clone().context("Choose a folder first")?;
-            let result =
-                tokio::task::spawn_blocking(move || folder.search_files(&path, &query)).await??;
-            let _ = tx
-                .send(Event::Activity("Searched folder files".into()))
-                .await;
-            Ok(file_output(result))
-        }
-        ToolCall::WriteFile { path, content } => {
-            let folder = req.folder.clone().context("Choose a folder first")?;
-            let binding = WriteBinding {
-                page_id: req.page,
-                turn_id: req.id,
-                call_id: seq,
-            };
-            let grant = folder.clone();
-            let (pending, review) =
-                tokio::task::spawn_blocking(move || grant.preview_write(binding, &path, content))
-                    .await??;
-            let result = approval(req, tx, Decision::File(review), None).await;
-            if !matches!(result, Reply::Approve) || req.cancel.is_cancelled() {
-                bail!("User did not approve the change");
-            }
-            tokio::task::spawn_blocking(move || folder.approve_write(binding, pending)).await??;
-            let _ = tx
-                .send(Event::Activity("Saved the approved file change".into()))
-                .await;
-            Ok("Saved approved file change".into())
-        }
-        ToolCall::SearchMemory { query } => {
-            memory_token(req)?;
-            let memories = db
-                .with_memory(move |c, memory| memory.recall(c, &query, 6))
-                .await?;
-            memory_token(req)?;
-            Ok(memories
-                .into_iter()
-                .map(|m| format!("{}: {}\n", m.id, m.text))
-                .collect())
-        }
-        ToolCall::SaveMemory { text } => suggest_memory(req, db, tx, text, memory_proposed).await,
-        ToolCall::UpdateMemory { id, text } => {
-            validate_memory_proposal(&text)?;
-            memory_change(req, db, tx, MemoryChange::Update(id, text)).await
-        }
-        ToolCall::ForgetMemory { id } => memory_change(req, db, tx, MemoryChange::Forget(id)).await,
-    }
-}
-
-fn file_output(output: tools::files::FileOutput) -> String {
-    if output.truncated {
-        format!("{}\n[truncated]", output.text)
-    } else {
-        output.text
-    }
-}
-
-fn memory_token(req: &Request) -> Result<&CancellationToken> {
-    req.memory
-        .as_ref()
-        .filter(|token| !token.is_cancelled())
-        .context("Memory is off")
-}
-
-async fn suggest_memory(
-    req: &Request,
-    db: &Db,
-    tx: &mpsc::Sender<Event>,
-    text: String,
-    proposed: &mut bool,
-) -> Result<String> {
-    memory_token(req)?;
-    ensure!(!req.cancel.is_cancelled(), "Turn stopped");
-    ensure!(!*proposed, "Already suggested a memory this turn");
-    validate_memory_proposal(&text)?;
-    let quote = text.trim();
-    ensure!(
-        req.text.contains(quote)
-            || req
-                .text
-                .as_bytes()
-                .windows(quote.len())
-                .any(|window| window.eq_ignore_ascii_case(quote.as_bytes())),
-        "Quote the fact from the latest user message"
-    );
-    *proposed = true;
-    memory_change(req, db, tx, MemoryChange::Save(text)).await
-}
-
-fn validate_memory_proposal(text: &str) -> Result<()> {
-    let text = text.trim();
-    ensure!(
-        !text.is_empty() && text.chars().take(1025).count() <= 1024,
-        "Memory must be a short fact"
-    );
-    Ok(())
-}
-
-enum MemoryChange<T> {
-    Save(String),
-    Update(T, String),
-    Forget(T),
-}
-
-async fn memory_change(
-    req: &Request,
-    db: &Db,
-    tx: &mpsc::Sender<Event>,
-    change: MemoryChange<i64>,
-) -> Result<String> {
-    let token = memory_token(req)?;
-    let mut change = match change {
-        MemoryChange::Save(text) => MemoryChange::Save(text),
-        MemoryChange::Update(id, text) => {
-            MemoryChange::Update(db.with_memory(move |_, memory| memory.get(id)).await?, text)
-        }
-        MemoryChange::Forget(id) => {
-            MemoryChange::Forget(db.with_memory(move |_, memory| memory.get(id)).await?)
-        }
-    };
-    let (current, proposed) = match &mut change {
-        MemoryChange::Save(text) => (None, Some(text)),
-        MemoryChange::Update(memory, text) => (Some(memory.text.clone()), Some(text)),
-        MemoryChange::Forget(memory) => (Some(memory.text.clone()), None),
-    };
-    let decision = Decision::Memory {
-        current,
-        proposed: proposed.as_deref().cloned(),
-    };
-    match (approval(req, tx, decision, Some(token)).await, proposed) {
-        (Reply::Approve, _) => {}
-        (Reply::Edit(text), Some(proposed)) => *proposed = text,
-        _ => bail!("User did not approve the memory change"),
-    }
-    let token = token.clone();
-    let cancel = req.cancel.clone();
-    db.write_memory(move |file| {
-        ensure!(
-            !token.is_cancelled() && !cancel.is_cancelled(),
-            "Memory approval was revoked"
-        );
-        match change {
-            MemoryChange::Save(text) => file.save(&text).map(|_| ()),
-            MemoryChange::Update(memory, text) => file.update(memory.id, memory.revision, &text),
-            MemoryChange::Forget(memory) => file.forget(memory.id, memory.revision),
-        }
-    })
-    .await?;
-    let _ = tx
-        .send(Event::Activity("Saved the approved memory change".into()))
-        .await;
-    Ok("Memory change saved".into())
-}
-
 fn limit(mut text: String, max: usize) -> String {
     if text.len() > max {
         text.truncate(text.floor_char_boundary(max));
@@ -918,378 +687,4 @@ fn limit(mut text: String, max: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    async fn next_event(events: &mut mpsc::Receiver<Event>) -> Event {
-        tokio::time::timeout(Duration::from_secs(2), events.recv())
-            .await
-            .expect("Memory review was not emitted")
-            .expect("Memory event stream closed")
-    }
-
-    fn memory_request() -> Request {
-        Request {
-            page: 1,
-            id: 1,
-            text: "Remember that I prefer quiet hotels.".into(),
-            origin: "typed",
-            model: String::new(),
-            name: String::new(),
-            instructions: String::new(),
-            images: Vec::new(),
-            revision: None,
-            retry: None,
-            skill: None,
-            catalog: Arc::default(),
-            folder: None,
-            search: None,
-            memory: Some(CancellationToken::new()),
-            cancel: CancellationToken::new(),
-            speech: None,
-        }
-    }
-
-    #[test]
-    fn downloads_folder_is_recognized_without_matching_unrelated_words() {
-        assert!(mentions_downloads(
-            "List all the folders in my download folder"
-        ));
-        assert!(mentions_downloads("What's in Downloads?"));
-        assert!(!mentions_downloads("Can you download a file?"));
-        assert!(!mentions_downloads("List the downloads_backup folder"));
-    }
-
-    #[tokio::test]
-    async fn rig_reads_granted_files_and_writes_only_the_approved_change() -> Result<()> {
-        use serde_json::json;
-        use std::fs;
-
-        let folder = tempfile::tempdir()?;
-        let file = folder.path().join("note.txt");
-        fs::write(&file, "original\n")?;
-        let profile = tempfile::tempdir()?;
-        let db = Db::open_at(profile.path().join("chat.sqlite3")).await?;
-        let mut req = memory_request();
-        req.text = "Read and update note.txt.".into();
-        req.memory = None;
-        req.folder = Some(Arc::new(FileGrant::open(req.page, folder.path())?));
-        let set = ToolSet {
-            files: true,
-            ..ToolSet::default()
-        };
-        let calls = json!({"message": {"tool_calls": [
-            {"function": {"name": "read_file", "arguments": {"path": "note.txt"}}},
-            {"function": {"name": "write_file", "arguments": {"path": "note.txt", "content": "rejected\n"}}},
-            {"function": {"name": "write_file", "arguments": {"path": "note.txt", "content": "approved\n"}}}
-        ]}, "done": true, "done_reason": "stop"});
-        let (completion, server) = completion::tests::ollama_fixture(vec![
-            format!("{calls}\n"),
-            "{\"message\":{\"content\":\"Updated note.txt.\"},\"done\":true,\"done_reason\":\"stop\"}\n".into(),
-        ]).await?;
-        let context = ChatContext {
-            completion,
-            params: json!({}),
-            input_budget: 6000,
-            output_tokens: 1024,
-            supports_tools: true,
-            set,
-            definitions: set.definitions(),
-            tool_cost: 400,
-            system: Arc::new(Message::system("Use the granted folder.")),
-            history: vec![],
-            current: Message::user(req.text.clone()),
-            omitted: false,
-        };
-        let (tx, mut rx) = mpsc::channel(16);
-        let mut sources = Vec::new();
-        let ((text, result), ()) =
-            tokio::join!(generate(&req, &db, &tx, context, &mut sources), async {
-                for (change, decision) in
-                    [("rejected", Reply::Reject), ("approved", Reply::Approve)]
-                {
-                    loop {
-                        let event = next_event(&mut rx).await;
-                        if let Event::Decision(Decision::File(review), reply) = event {
-                            assert_eq!(review.path, "note.txt");
-                            assert!(review.diff.contains(&format!("+{change}")));
-                            assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
-                            assert!(reply.send(decision).is_ok());
-                            break;
-                        }
-                        assert!(!matches!(event, Event::Decision(..)), "Unexpected review");
-                    }
-                }
-            });
-        result?;
-        assert_eq!(text, "Updated note.txt.");
-        assert_eq!(fs::read_to_string(&file)?, "approved\n");
-        let requests = server.await??;
-        let messages = requests[1]["messages"].as_array().unwrap();
-        for (tool, expected) in [
-            ("read_file", "original"),
-            ("write_file", "User did not approve the change"),
-            ("write_file", "Saved approved file change"),
-        ] {
-            assert!(
-                messages.iter().any(|message| {
-                    message["role"] == "tool"
-                        && message["tool_name"] == tool
-                        && message["content"]
-                            .as_str()
-                            .is_some_and(|text| text.contains(expected))
-                }),
-                "Model did not receive {tool} result: {expected}"
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn rig_replays_reviewed_tool_results_and_disables_tools_at_the_limit() -> Result<()> {
-        use serde_json::json;
-
-        let req = memory_request();
-        let profile = tempfile::tempdir()?;
-        let db = Db::open_at(profile.path().join("chat.sqlite3")).await?;
-        let set = ToolSet {
-            memory: true,
-            ..ToolSet::default()
-        };
-        let proposal = json!({"message": {
-            "content": "I'll save that.", "thinking": "private",
-            "tool_calls": [{
-                "function": {"name": "save_memory", "arguments": {"text": "I prefer quiet hotels"}}
-            }]
-        }, "done": true, "done_reason": "stop"});
-        let search_batch = json!({"message": {"tool_calls": vec![
-            json!({"function": {"name": "search_memory", "arguments": {"query": "hotels"}}});
-            MAX_TOOL_CALLS
-        ]}, "done": true, "done_reason": "stop"});
-        let (completion, server) = completion::tests::ollama_fixture(vec![
-            format!("{proposal}\n"),
-            format!("{search_batch}\n"),
-            "{\"message\":{\"content\":\"日本語の回答\"},\"done\":true,\"done_reason\":\"stop\"}"
-                .into(),
-        ])
-        .await?;
-        let context = ChatContext {
-            completion,
-            params: json!({"think": false, "options": {"num_ctx": 8192}}),
-            input_budget: 6000,
-            output_tokens: 1024,
-            supports_tools: true,
-            set,
-            definitions: set.definitions(),
-            tool_cost: 400,
-            system: Arc::new(Message::system("test instructions")),
-            history: vec![],
-            current: with_images(req.text.clone(), &[vec![1, 2, 3]]),
-            omitted: false,
-        };
-        let (tx, mut rx) = mpsc::channel(16);
-        let mut sources = Vec::new();
-        let ((text, result), ()) =
-            tokio::join!(generate(&req, &db, &tx, context, &mut sources), async {
-                assert!(matches!(next_event(&mut rx).await, Event::Delta(_)));
-                assert!(matches!(next_event(&mut rx).await, Event::Reset));
-                let Event::Decision(Decision::Memory { .. }, reply) = next_event(&mut rx).await
-                else {
-                    panic!("Expected a memory review");
-                };
-                assert!(
-                    db.with_memory(|_, memory| memory.search("", 5))
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
-                assert!(reply.send(Reply::Approve).is_ok());
-            });
-        result?;
-        assert_eq!(text, "日本語の回答");
-        let requests = server.await??;
-        assert_eq!(
-            requests[0]["options"],
-            json!({"num_ctx": 8192, "num_predict": 1024})
-        );
-        assert_eq!(requests[0]["think"], false);
-        assert_eq!(requests[0]["messages"][1]["images"], json!(["AQID"]));
-        assert!(
-            requests[0]["tools"]
-                .as_array()
-                .is_some_and(|tools| !tools.is_empty())
-        );
-        let messages = requests[1]["messages"].as_array().unwrap();
-        let call = &messages[2]["tool_calls"][0];
-        let result = &messages[3];
-        assert_eq!(result["role"], "tool");
-        assert_eq!(result["tool_name"], "save_memory");
-        assert_eq!(result["tool_call_id"], call["id"]);
-        assert_eq!(result["content"], "Memory change saved");
-
-        assert!(requests[2]["tools"].as_array().is_none_or(Vec::is_empty));
-        let messages = requests[2]["messages"].as_array().unwrap();
-        for evidence in [
-            "Memory change saved",
-            "I prefer quiet hotels",
-            "Tool limit reached",
-        ] {
-            assert!(
-                messages.iter().any(|message| {
-                    message["role"] == "user"
-                        && message["content"]
-                            .as_str()
-                            .is_some_and(|text| text.contains(evidence))
-                }),
-                "Final round lost tool output: {evidence}"
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_full_speech_queue_cannot_block_reply_commit_or_completion() -> Result<()> {
-        let profile = tempfile::tempdir()?;
-        let db = Db::open_at(profile.path().join("chat.sqlite3")).await?;
-        let (page, answer) = db
-            .call(|c| {
-                let page = store::snapshot(c)?.settings.last_page_id;
-                let (_, answer) = store::begin(
-                    c,
-                    page,
-                    "Hello".into(),
-                    "call".into(),
-                    "model".into(),
-                    vec![],
-                    None,
-                )?;
-                Ok((page, answer))
-            })
-            .await?;
-        let mut req = memory_request();
-        let (speech, mut playback) = mpsc::channel(1);
-        speech.try_send("already queued".into())?;
-        req.speech = Some(speech);
-        let cancel = req.cancel.clone();
-        let (events, mut rx) = mpsc::channel(1);
-        tokio::join!(
-            finish_reply(
-                &mut req,
-                &db,
-                &events,
-                answer,
-                "Final answer.".into(),
-                Ok(()),
-                vec![]
-            ),
-            async {
-                let event = next_event(&mut rx).await;
-                assert!(matches!(
-                    event,
-                    Event::Finished {
-                        status: "complete",
-                        save_error: None,
-                        ..
-                    }
-                ));
-                let stored = db.call(move |c| store::page(c, page)).await.unwrap();
-                let reply = stored.messages.last().unwrap();
-                assert_eq!(
-                    (reply.content.as_str(), reply.status.as_str()),
-                    ("Final answer.", "complete")
-                );
-                cancel.cancel();
-            },
-        );
-        assert_eq!(playback.recv().await.as_deref(), Some("already queued"));
-        assert_eq!(playback.recv().await, None);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn memory_suggestion_requires_current_evidence_and_saves_only_the_reviewed_fact()
-    -> Result<()> {
-        let req = memory_request();
-        let profile = tempfile::tempdir()?;
-        let db = Db::open_at(profile.path().join("chat.sqlite3")).await?;
-        let (tx, mut rx) = mpsc::channel(4);
-        let mut proposed = false;
-        let fact = "i prefer quiet hotels";
-        for invalid in ["", "I prefer crowded hotels"] {
-            assert!(
-                suggest_memory(&req, &db, &tx, invalid.into(), &mut proposed)
-                    .await
-                    .is_err()
-            );
-            assert!(rx.try_recv().is_err());
-        }
-        let (result, ()) = tokio::join!(
-            suggest_memory(&req, &db, &tx, fact.into(), &mut proposed),
-            async {
-                let Event::Decision(Decision::Memory { proposed, .. }, reply) =
-                    next_event(&mut rx).await
-                else {
-                    panic!("Expected a memory review");
-                };
-                assert_eq!(proposed.as_deref(), Some(fact));
-                assert!(
-                    db.with_memory(|_, memory| memory.search("", 5))
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
-                assert!(
-                    reply
-                        .send(Reply::Edit("Prefers quiet hotels when traveling".into()))
-                        .is_ok()
-                );
-            },
-        );
-        result?;
-        let saved = db.with_memory(|_, memory| memory.search("", 5)).await?;
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].text, "Prefers quiet hotels when traveling");
-        assert!(
-            suggest_memory(&req, &db, &tx, fact.into(), &mut proposed)
-                .await
-                .is_err()
-        );
-        assert!(matches!(rx.try_recv(), Ok(Event::Activity(_))));
-        assert!(rx.try_recv().is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn memory_suggestion_does_not_write_after_dismissal_or_revocation() -> Result<()> {
-        let profile = tempfile::tempdir()?;
-        let db = Db::open_at(profile.path().join("chat.sqlite3")).await?;
-        for revoke in [false, true] {
-            let req = memory_request();
-            let (tx, mut rx) = mpsc::channel(4);
-            let mut proposed = false;
-            let (result, ()) = tokio::join!(
-                suggest_memory(&req, &db, &tx, "quiet hotels".into(), &mut proposed),
-                async {
-                    let Event::Decision(Decision::Memory { .. }, reply) = next_event(&mut rx).await
-                    else {
-                        panic!("Expected a memory review");
-                    };
-                    if revoke {
-                        req.memory.as_ref().unwrap().cancel();
-                        assert!(reply.send(Reply::Approve).is_ok());
-                    } else {
-                        assert!(reply.send(Reply::Reject).is_ok());
-                    }
-                },
-            );
-            assert!(result.is_err());
-            assert!(
-                db.with_memory(|_, memory| memory.search("", 5))
-                    .await?
-                    .is_empty()
-            );
-        }
-        Ok(())
-    }
-}
+mod tests;

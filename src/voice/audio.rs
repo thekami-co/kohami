@@ -14,7 +14,7 @@ use cpal::{
 };
 use ringbuf::{
     HeapCons, HeapProd, HeapRb,
-    traits::{Consumer, Observer, Producer, Split},
+    traits::{Consumer, Producer, Split},
 };
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -39,12 +39,19 @@ const DEVICE_STALL: Duration = Duration::from_secs(3);
 /// Dropping the sender immediately releases that thread and closes the device.
 struct DeviceLifetime {
     active: Arc<AtomicBool>,
-    _stop: thread_channel::Sender<()>,
+    stop: Option<thread_channel::Sender<()>>,
+}
+
+impl DeviceLifetime {
+    fn stop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        self.stop.take();
+    }
 }
 
 impl Drop for DeviceLifetime {
     fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
+        self.stop();
     }
 }
 
@@ -77,7 +84,7 @@ async fn open_device<T: Send + 'static>(
         .context("Could not start the audio device thread")?;
     let lifetime = DeviceLifetime {
         active,
-        _stop: stop,
+        stop: Some(stop),
     };
     Ok((
         lifetime,
@@ -189,10 +196,22 @@ struct Input {
     rate: u32,
     ring: HeapCons<f32>,
     status: Arc<AtomicU32>,
+    producer_closed: oneshot::Receiver<()>,
+}
+
+struct InputProducer {
+    ring: HeapProd<f32>,
+    _alive: oneshot::Sender<()>,
+}
+
+impl InputProducer {
+    fn push(&mut self, sample: f32) -> bool {
+        self.ring.try_push(sample).is_ok()
+    }
 }
 
 pub struct Capture {
-    device: Option<DeviceLifetime>,
+    device: DeviceLifetime,
     input: Input,
     converter: Option<Converter>,
     buffer: Vec<f32>,
@@ -221,7 +240,7 @@ macro_rules! sample_format {
 fn input_stream<T: SizedSample>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    mut ring: HeapProd<f32>,
+    mut producer: InputProducer,
     status: Arc<AtomicU32>,
     active: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
@@ -240,7 +259,7 @@ where
                 for frame in data.chunks_exact(channels) {
                     let sample =
                         frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32;
-                    if ring.try_push(sample).is_err() {
+                    if !producer.push(sample) {
                         status.store(INPUT_OVERFLOW, Ordering::Release);
                         return;
                     }
@@ -275,13 +294,18 @@ impl Capture {
                 "Microphone startup cancelled."
             );
             let (writer, ring) = HeapRb::new(rate as usize).split();
+            let (alive, producer_closed) = oneshot::channel();
+            let producer = InputProducer {
+                ring: writer,
+                _alive: alive,
+            };
             let status = Arc::new(AtomicU32::new(0));
             let stream = sample_format!(
                 supported.sample_format(),
                 input_stream,
                 &device,
                 &config,
-                writer,
+                producer,
                 status.clone(),
                 active.clone()
             )?;
@@ -292,12 +316,20 @@ impl Capture {
             stream
                 .play()
                 .context("Could not start the microphone. Check permissions and retry.")?;
-            Ok((stream, Input { rate, ring, status }))
+            Ok((
+                stream,
+                Input {
+                    rate,
+                    ring,
+                    status,
+                    producer_closed,
+                },
+            ))
         })
         .await?;
         let converter = Converter::new(input.rate, RATE)?;
         Ok(Self {
-            device: Some(device),
+            device,
             input,
             converter,
             buffer: vec![0.0; BLOCK * 8],
@@ -315,14 +347,9 @@ impl Capture {
         }
     }
 
-    fn read_ready(&mut self, output: &mut Vec<i16>) -> Result<()> {
+    fn read_ready(&mut self, output: &mut Vec<i16>) -> Result<usize> {
         self.error_status()?;
         let count = self.input.ring.pop_slice(&mut self.buffer);
-        if count != 0 {
-            self.last_input = Instant::now();
-        } else if self.device.is_some() && self.last_input.elapsed() >= DEVICE_STALL {
-            bail!("The microphone stopped delivering audio. Reconnect it and retry.");
-        }
         let data = &self.buffer[..count];
         if let Some(converter) = &mut self.converter {
             converter.append(data, |samples| {
@@ -331,31 +358,29 @@ impl Capture {
         } else {
             output.extend(data.iter().copied().map(pcm));
         }
-        Ok(())
+        Ok(count)
     }
 
-    pub(crate) async fn read_into(&mut self, output: &mut Vec<i16>) -> Result<bool> {
+    pub(crate) async fn read_into(&mut self, output: &mut Vec<i16>) -> Result<()> {
         let previous = output.len();
         loop {
-            self.read_ready(output)?;
-            if output.len() != previous {
-                return Ok(true);
+            if self.read_ready(output)? != 0 {
+                self.last_input = Instant::now();
+            } else if self.last_input.elapsed() >= DEVICE_STALL {
+                bail!("The microphone stopped delivering audio. Reconnect it and retry.");
             }
-            if self.device.is_none() {
-                return Ok(false);
+            if output.len() != previous {
+                return Ok(());
             }
             sleep(POLL).await;
         }
     }
 
-    fn finish(&mut self, output: &mut Vec<i16>) -> Result<()> {
-        self.device.take();
-        loop {
-            self.read_ready(output)?;
-            if self.input.ring.is_empty() {
-                break;
-            }
-        }
+    async fn finish(mut self, output: &mut Vec<i16>) -> Result<()> {
+        self.device.stop();
+        // An in-flight callback can still enqueue samples until it drops the producer.
+        let _ = (&mut self.input.producer_closed).await;
+        while self.read_ready(output)? != 0 {}
         if let Some(converter) = &mut self.converter {
             converter.finish(|samples| output.extend(samples.iter().copied().map(pcm)))?;
         }
@@ -623,17 +648,22 @@ impl Dictation {
         let (finish, abort) = (stop.clone(), discard.clone());
         let task = tokio::spawn(async move {
             let mut samples = Vec::new();
-            while samples.len() < MAX_SAMPLES {
+            let drain = loop {
+                if samples.len() >= MAX_SAMPLES {
+                    break false;
+                }
                 tokio::select! {
                     biased;
                     _ = abort.cancelled() => return Ok(Vec::new()),
-                    _ = finish.cancelled() => { capture.finish(&mut samples)?; break; }
-                    data = capture.read_into(&mut samples) => {
-                        if !data? { break; }
-                    },
+                    _ = finish.cancelled() => break true,
+                    data = capture.read_into(&mut samples) => data?,
                 }
+            };
+            if drain {
+                capture.finish(&mut samples).await?;
+            } else {
+                drop(capture);
             }
-            drop(capture);
             samples.truncate(MAX_SAMPLES);
             end.send_replace(true);
             Ok(samples)
@@ -666,5 +696,51 @@ impl Dictation {
         }
         let text = worker.transcribe(samples, cancel).await?;
         Ok((!text.trim().is_empty()).then_some(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stopping_capture_keeps_samples_from_the_last_callback() -> Result<()> {
+        let (writer, ring) = HeapRb::new(4).split();
+        let (alive, producer_closed) = oneshot::channel();
+        let mut producer = InputProducer {
+            ring: writer,
+            _alive: alive,
+        };
+        let (stop, stopped) = thread_channel::channel();
+        let capture = Capture {
+            device: DeviceLifetime {
+                active: Arc::new(AtomicBool::new(true)),
+                stop: Some(stop),
+            },
+            input: Input {
+                rate: RATE,
+                ring,
+                status: Arc::new(AtomicU32::new(0)),
+                producer_closed,
+            },
+            converter: None,
+            buffer: vec![0.0; 4],
+            last_input: Instant::now(),
+        };
+        let mut samples = Vec::new();
+        {
+            let finish = capture.finish(&mut samples);
+            tokio::pin!(finish);
+            assert!(futures::poll!(finish.as_mut()).is_pending());
+            assert_eq!(
+                stopped.try_recv(),
+                Err(thread_channel::TryRecvError::Disconnected)
+            );
+            assert!(producer.push(0.25));
+            drop(producer);
+            finish.await?;
+        }
+        assert_eq!(samples, [pcm(0.25)]);
+        Ok(())
     }
 }

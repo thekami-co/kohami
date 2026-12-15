@@ -5,7 +5,7 @@ mod settings;
 use super::*;
 use crate::voice::{
     Call, CallEvent, CallPhase, CallStatus, CustomVoice, Dictation, InstallProgress, InstallStage,
-    Pack, Playback, RvcTuning, SpeechText, Voice, worker::Worker,
+    Pack, Playback, RvcTuning, Voice, speech_segments, worker::Worker,
 };
 use gpui_kit::component::{
     Sizable,
@@ -360,12 +360,7 @@ impl Kohami {
             window,
             cx,
             async move {
-                let mut parser = SpeechText::new();
-                let prose = parser
-                    .push(&text)
-                    .into_iter()
-                    .chain(parser.finish())
-                    .collect::<Vec<_>>();
+                let prose = speech_segments(&text);
                 if prose.is_empty() {
                     return Ok(());
                 }

@@ -7,7 +7,7 @@ pub mod worker;
 pub use audio::{Dictation, Playback};
 pub use call::{Call, CallEvent, CallPhase, CallStatus};
 pub use install::{InstallProgress, InstallStage, Pack, Voice};
-pub use speech::SpeechText;
+pub(crate) use speech::speech_segments;
 pub use worker::CustomVoice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

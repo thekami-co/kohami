@@ -265,7 +265,7 @@ impl Actor {
                         accepted_level *= 0.6;
                     }
                     data = capture.read_into(&mut captured) => {
-                        if !data? { return Err(anyhow!("The microphone closed. Reconnect it and retry the call.")); }
+                        data?;
                         let mut data = captured.as_slice();
                         while !data.is_empty() {
                             let taken = (FRAME - buffered).min(data.len());

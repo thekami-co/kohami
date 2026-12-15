@@ -14,9 +14,9 @@ import sys
 import tempfile
 from threading import Event, Timer
 from urllib.parse import quote
-from urllib.request import urlopen
 import wave
-import zipfile
+
+from build_common import copy_windows_crt, extract_archive, fetch, run, sha256, write_archive
 
 VOICE = Path(__file__).resolve().parent
 PYTHON = "3.12.14"
@@ -29,40 +29,14 @@ OFFLINE = dict(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELE
                TORCH_FORCE_WEIGHTS_ONLY_LOAD="1")
 
 
-def run(*args, **kwargs):
-    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
-
-
 def query(python, expression):
     return Path(run(python, "-I", "-c", expression, capture_output=True, text=True).stdout.strip())
-
-
-def sha256(path):
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
-
-
-def fetch(url, path, digest, size=None):
-    if path.is_file() and (size is None or path.stat().st_size == size) and sha256(path) == digest:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    staged = path.with_name(path.name + ".partial")
-    try:
-        with urlopen(url, timeout=40) as response, staged.open("wb") as dest:
-            if not response.geturl().startswith("https://"):
-                raise RuntimeError("Pack asset redirected away from HTTPS")
-            shutil.copyfileobj(response, dest, 1024 * 1024)
-        if (size is not None and size != staged.stat().st_size) or sha256(staged) != digest:
-            raise RuntimeError(f"Downloaded file did not match its pin: {path.name}")
-        staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
 
 
 def bundling_notices(bundle):
     source = bundle / "source"
     source.mkdir()
-    for file in ("build_pack.py", "pyproject.toml", "uv.lock"):
+    for file in ("build_pack.py", "build_common.py", "pyproject.toml", "uv.lock"):
         shutil.copy2(VOICE / file, source / file)
     (bundle / "NOTICES.txt").write_text(
         "Kohami private speech runtime\n\n"
@@ -73,17 +47,6 @@ def bundling_notices(bundle):
         "information and exact downloads are shown by Kohami before installation.\n",
         encoding="utf-8",
     )
-
-
-def copy_windows_crt(interpreter):
-    # Native wheels need the redistributable CRT on clean Windows installations.
-    redist = Path(os.environ["VCToolsRedistDir"]) / "x64"
-    dirs = sorted(redist.glob("Microsoft.VC*.CRT"))
-    if not dirs:
-        raise RuntimeError("The MSVC x64 redistributable CRT directory was not found")
-    for directory in dirs:
-        for dll in directory.glob("*.dll"):
-            shutil.copy2(dll, interpreter / dll.name)
 
 
 def split_archive(archive, out, revision):
@@ -139,21 +102,13 @@ def build(args):
         shutil.copy2(VOICE / "worker.py", bundle / "worker.py")
         stem = f"kohami-voice-rvc-{args.backend}-{OS}-x86_64"
         archive = scratch / (stem + ".zip")
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zip_file:
-            for file in sorted(path for path in bundle.rglob("*") if path.is_file()):
-                zip_file.write(file, file.relative_to(bundle).as_posix())
+        write_archive(bundle, archive)
         shutil.rmtree(bundle)
         shutil.rmtree(scratch / "build-env")
         # Unzip under a path with spaces and Unicode, outside the build environment.
         relocated = scratch / "relocated voice é"
-        with zipfile.ZipFile(archive) as zip_file:
-            entries = zip_file.infolist()
-            unpacked_size = sum(entry.file_size for entry in entries)
-            zip_file.extractall(relocated)
-            if OS == "linux":
-                for entry in entries:
-                    if (entry.external_attr >> 16) & 0o111:
-                        (relocated / entry.filename).chmod(0o700)
+        entries = extract_archive(archive, relocated, 0o700 if OS == "linux" else None)
+        unpacked_size = sum(entry.file_size for entry in entries)
         smoke(relocated, args.backend, args.models, require_gpu=args.require_gpu)
         shutil.rmtree(relocated)
         record = dict(pack="rvc", backend=args.backend, os=OS, arch="x86_64",

@@ -8,13 +8,11 @@ from pathlib import Path
 import platform
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 import wave
-import zipfile
 
-from build_pack import fetch
+from build_common import copy_windows_crt, extract_archive, fetch, run, write_archive
 from worker import read_frame, send
 
 
@@ -24,10 +22,6 @@ WINDOWS = sys.platform == "win32"
 EXE = "kohami.exe" if WINDOWS else "kohami"
 PYTHON_EXE = Path("python.exe" if WINDOWS else "bin/python3.11")
 SITE = Path("Lib/site-packages" if WINDOWS else "lib/python3.11/site-packages")
-
-
-def run(*args, **kwargs):
-    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
 
 
 def build(args):
@@ -50,31 +44,18 @@ def build(args):
         python = runtime / "python"
         shutil.copytree(prefix, python, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         if WINDOWS:
-            crt = Path(os.environ["VCToolsRedistDir"]) / "x64"
-            dlls = sorted(crt.glob("Microsoft.VC*.CRT/*.dll"))
-            if not dlls:
-                raise RuntimeError("Run from an x64 Visual Studio developer shell with the MSVC CRT installed")
-            for dll in dlls:
-                shutil.copy2(dll, python / dll.name)
+            copy_windows_crt(python)
         run("uv", "--no-config", "pip", "sync", "--python", python / PYTHON_EXE,
             "--target", python / SITE, "--only-binary", ":all:", "--require-hashes", "--link-mode", "copy",
             VOICE / "dictation-requirements.txt")
         shutil.copy2(VOICE / "dictation.py", runtime / "dictation.py")
         shutil.copy2(args.app, bundle / EXE)
         archive = scratch / target
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zip_file:
-            for file in sorted(bundle.rglob("*")):
-                if file.is_file():
-                    zip_file.write(file, file.relative_to(bundle).as_posix())
+        write_archive(bundle, archive)
         # Verify from the ZIP, not the staging copy or a developer interpreter.
         moved = scratch / "relocated dictation é"
         shutil.rmtree(bundle)
-        with zipfile.ZipFile(archive) as zip_file:
-            zip_file.extractall(moved)
-            if not WINDOWS:
-                for entry in zip_file.infolist():
-                    if (entry.external_attr >> 16) & 0o111:
-                        (moved / entry.filename).chmod(0o755)
+        extract_archive(archive, moved, None if WINDOWS else 0o755)
         smoke(moved / "dictation-runtime", args.gpu_sample, scratch / "models", args.supertonic_models)
         archive.replace(args.out / target)
     print(f"Bundled {args.out / target}")
@@ -90,9 +71,9 @@ def gpu_requests(sample, models):
         if len(pcm) != source.getnframes() * 2:
             raise ValueError("GPU smoke sample is truncated")
     pins = json.loads((VOICE / "dictation-assets.json").read_text(encoding="utf-8"))
+    base = f'{pins["base_url"]}/{pins["revision"]}/{pins["subdirectory"]}'
     for asset in pins["files"]:
-        url = f'{pins["base_url"]}/{pins["revision"]}/{asset["name"]}'
-        fetch(url, models / asset["name"], asset["sha256"], asset["bytes"])
+        fetch(f'{base}/{asset["name"]}', models / asset["name"], asset["sha256"], asset["bytes"])
     assets = {name: str(models / file) for name, file in
               (("encoder", "encoder.onnx"), ("decoder", "decoder_joint.onnx"),
                ("tokenizer", "tokenizer.model"))}

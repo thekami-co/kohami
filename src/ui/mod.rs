@@ -1,4 +1,5 @@
 mod controls;
+mod conversation;
 mod render;
 mod speech;
 mod theme;
@@ -8,7 +9,7 @@ mod turn;
 use crate::{
     chat,
     ollama::{LocalStatus, Model, Ollama},
-    store::{self, ChatPage, Db, Memory, Message, Page, SearchHit, Settings},
+    store::{self, Db, Memory, Page, SearchHit, Settings},
     tools::{
         files::FileGrant,
         search::{BraveKey, Provider},
@@ -30,6 +31,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use conversation::ChatView;
 use theme::Palette;
 use toast::ToastKind;
 
@@ -131,89 +133,6 @@ struct Attachment {
     thumb: Arc<gpui_kit::Image>,
 }
 
-struct Row {
-    message: Message,
-    markdown: Option<Entity<TextViewState>>,
-    thumbs: Option<Vec<Arc<gpui_kit::Image>>>,
-}
-impl From<Message> for Row {
-    fn from(message: Message) -> Self {
-        Self {
-            message,
-            markdown: None,
-            thumbs: None,
-        }
-    }
-}
-struct ChatView {
-    draft: String,
-    revision: i64,
-    attachments: Vec<Attachment>,
-    rows: Vec<Row>,
-    list: ListState,
-    loading_older: bool,
-    older: bool,
-    gap_after: Option<i64>,
-    folder: Option<Arc<FileGrant>>,
-    skill: Option<String>,
-    note: Option<String>,
-    unsaved: HashMap<i64, &'static str>,
-    sources: HashMap<i64, Vec<crate::tools::search::SearchHit>>,
-    expanded: HashSet<i64>,
-}
-
-impl ChatView {
-    fn new(data: ChatPage) -> Self {
-        let list = ListState::new(data.messages.len(), ListAlignment::Top, px(220.));
-        list.set_follow_mode(FollowMode::Tail);
-        list.scroll_to_end();
-        let older = data.messages.len() >= 50;
-        Self {
-            draft: data.draft,
-            revision: data.draft_revision,
-            attachments: Vec::new(),
-            rows: data.messages.into_iter().map(Row::from).collect(),
-            list,
-            loading_older: false,
-            older,
-            gap_after: None,
-            folder: None,
-            skill: None,
-            note: None,
-            unsaved: HashMap::new(),
-            sources: HashMap::new(),
-            expanded: HashSet::new(),
-        }
-    }
-    fn append(&mut self, row: Message) {
-        let end = self.rows.len();
-        self.list.splice(end..end, 1);
-        self.rows.push(row.into());
-    }
-    fn replace_reply(&mut self, id: i64, text: &str, append: bool, cx: &mut App) {
-        let Some(index) = self.rows.iter().position(|row| row.message.id == id) else {
-            return;
-        };
-        let row = &mut self.rows[index];
-        if append {
-            row.message.content.push_str(text);
-        } else {
-            row.message.content.clear();
-            row.message.content.push_str(text);
-        }
-        if let Some(state) = &row.markdown {
-            state.update(cx, |state, cx| {
-                if append {
-                    state.push_str(text, cx);
-                } else {
-                    state.set_text(text, cx);
-                }
-            });
-        }
-        self.list.remeasure_items(index..index + 1);
-    }
-}
-
 struct Pending {
     detail: chat::Decision,
     response: oneshot::Sender<chat::Reply>,
@@ -228,7 +147,7 @@ struct Active {
     origin: &'static str,
     submitted: String,
     revision: Option<i64>,
-    attachment_count: usize,
+    submitted_attachments: Vec<Arc<gpui_kit::Image>>,
     cancel: CancellationToken,
     approval: Option<Pending>,
     activities: Vec<String>,
@@ -250,7 +169,6 @@ pub struct Kohami {
     refreshing: bool,
     model_install: Option<CancellationToken>,
     model_progress: Option<String>,
-    reasoning: Option<serde_json::Value>,
     pages: Vec<Page>,
     chats: HashMap<i64, ChatView>,
     page: i64,
@@ -396,7 +314,6 @@ impl Kohami {
             refreshing: false,
             model_install: None,
             model_progress: None,
-            reasoning: None,
             pages: Vec::new(),
             chats: HashMap::new(),
             page: 0,
@@ -543,74 +460,6 @@ impl Kohami {
         cx.notify();
     }
 
-    fn install_view(&mut self, page: i64, data: ChatPage) {
-        self.revision = self.revision.max(data.draft_revision);
-        self.chats
-            .entry(page)
-            .or_insert_with(|| ChatView::new(data));
-    }
-
-    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self
-            .chats
-            .get(&self.page)
-            .map(|v| v.draft.clone())
-            .unwrap_or_default();
-        self.updating_composer = true;
-        self.composer
-            .update(cx, |input, cx| input.set_value(draft, window, cx));
-        self.updating_composer = false;
-        self.focus_composer(window, cx);
-    }
-
-    fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.composer.clone();
-        window.defer(cx, move |window, cx| {
-            input.update(cx, |input, cx| input.focus(window, cx))
-        });
-    }
-
-    fn draft_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.chats.get_mut(&self.page) else {
-            return;
-        };
-        let text = self.composer.read(cx).value();
-        if text.as_ref() == view.draft {
-            return;
-        }
-        self.revision += 1;
-        view.draft = text.to_string();
-        view.revision = self.revision;
-        let page = self.page;
-        self.draft_timer = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
-            let _ = weak.update(cx, |state, cx| state.flush_draft(page, cx));
-        }));
-        cx.notify();
-    }
-
-    fn flush_draft(&self, page: i64, cx: &mut Context<Self>) {
-        let (Some(db), Some(chat)) = (self.db.clone(), self.chats.get(&page)) else {
-            return;
-        };
-        let text = chat.draft.clone();
-        let revision = chat.revision;
-        let task = self.runtime.spawn(async move {
-            db.call(move |c| store::save_draft(c, page, text, revision))
-                .await
-        });
-        cx.spawn(async move |weak, cx| {
-            if let Ok(Err(e)) = task.await {
-                let _ = weak.update(cx, |state, cx| {
-                    state.show_toast(ToastKind::Error, format!("Couldn't save draft: {e}"), cx);
-                });
-            }
-        })
-        .detach();
-    }
-
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
             return true;
@@ -689,125 +538,6 @@ impl Kohami {
         }
     }
 
-    fn show_page(
-        &mut self,
-        id: i64,
-        reveal: Option<i64>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(db) = self.db.clone() else {
-            return;
-        };
-        if id != self.page || self.speech.dictating() {
-            self.stop_audio();
-        }
-        if id != self.page {
-            self.flush_draft(self.page, cx);
-        }
-        self.navigation += 1;
-        let nav = self.navigation;
-        self.panel = Panel::None;
-        self.surface = Surface::Chat;
-        self.compact_rail = false;
-        self.unread.remove(&id);
-        self.loading_page = true;
-        self.run(
-            window,
-            cx,
-            async move { db.call(move |c| store::open_page(c, id, reveal)).await },
-            move |state, r, window, cx| {
-                if state.navigation != nav {
-                    return;
-                }
-                state.loading_page = false;
-                match r {
-                    Ok((data, target)) => {
-                        state.page = id;
-                        state.install_view(id, data);
-                        if let Some(view) = state.chats.get_mut(&id) {
-                            if let Some(target) = target
-                                && !reveal.is_some_and(|mid| {
-                                    view.rows.iter().any(|r| r.message.id == mid)
-                                })
-                            {
-                                view.gap_after = target.last().map(|m| m.id).filter(|end| {
-                                    view.rows.first().is_some_and(|row| row.message.id > *end)
-                                });
-                                let mut rows: Vec<_> = target.into_iter().map(Row::from).collect();
-                                rows.append(&mut view.rows);
-                                rows.sort_unstable_by_key(|r| r.message.id);
-                                rows.dedup_by_key(|r| r.message.id);
-                                view.rows = rows;
-                                view.list.reset(view.rows.len());
-                                view.older = true;
-                            }
-                            if let Some(index) = reveal
-                                .and_then(|mid| view.rows.iter().position(|r| r.message.id == mid))
-                            {
-                                view.list.pause_following_tail();
-                                view.list.scroll_to_reveal_item(index);
-                            }
-                        }
-                        state.restore_draft(window, cx);
-                    }
-                    Err(e) => state.show_toast(ToastKind::Error, e.to_string(), cx),
-                }
-                cx.notify();
-            },
-        );
-        cx.notify();
-    }
-
-    fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(db) = self.db.clone() else {
-            return;
-        };
-        if self.speech.dictating() {
-            self.stop_audio();
-            cx.notify();
-        }
-        let current = self.page;
-        let reuse = self
-            .chats
-            .get(&current)
-            .is_some_and(|v| v.attachments.is_empty() && v.draft.trim().is_empty())
-            && !self.active.as_ref().is_some_and(|a| a.page == current);
-        self.flush_draft(current, cx);
-        self.run(
-            window,
-            cx,
-            async move { db.call(move |c| store::new_page(c, current, reuse)).await },
-            |state, r, window, cx| {
-                match r {
-                    Ok(id) => {
-                        state.show_page(id, None, window, cx);
-                        state.reload_pages(window, cx);
-                    }
-                    Err(e) => state.show_toast(ToastKind::Error, e.to_string(), cx),
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn reload_pages(&self, window: &Window, cx: &mut Context<Self>) {
-        let Some(db) = self.db.clone() else {
-            return;
-        };
-        self.run(
-            window,
-            cx,
-            async move { db.call(store::snapshot).await },
-            |state, r, _, cx| {
-                if let Ok(snapshot) = r {
-                    state.pages = snapshot.pages;
-                    cx.notify();
-                }
-            },
-        );
-    }
-
     fn refresh_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.refreshing {
             return;
@@ -838,7 +568,7 @@ impl Kohami {
                                     state.save_settings(move |s| s.model = next, window, cx);
                                 }
                             } else {
-                                state.load_reasoning(window, cx);
+                                state.clear_unsupported_reasoning();
                             }
                         }
                     }
@@ -866,33 +596,24 @@ impl Kohami {
         self.save_settings(move |s| s.model = name, window, cx);
     }
 
-    fn load_reasoning(&self, window: &Window, cx: &mut Context<Self>) {
-        let (Some(db), Some(model)) = (self.db.clone(), self.current_model().cloned()) else {
+    fn clear_unsupported_reasoning(&self) {
+        let (Some(db), Some(model)) = (self.db.clone(), self.current_model()) else {
             return;
         };
         let name = model.name.clone();
-        self.run(
-            window,
-            cx,
-            async move {
-                db.call(move |c| {
-                    let value = store::reasoning(c, &model.name)?
-                        .and_then(|s| serde_json::from_str(&s).ok());
-                    if value.as_ref().is_some_and(|v| !model.reasoning.contains(v)) {
-                        store::set_reasoning(c, &model.name, None)?;
-                        return Ok(None);
+        let allowed = model.reasoning.clone();
+        self.runtime.spawn(async move {
+            let _ = db
+                .call(move |c| {
+                    let value =
+                        store::reasoning(c, &name)?.and_then(|s| serde_json::from_str(&s).ok());
+                    if value.as_ref().is_some_and(|v| !allowed.contains(v)) {
+                        store::set_reasoning(c, &name, None)?;
                     }
-                    Ok(value)
+                    Ok(())
                 })
-                .await
-            },
-            move |state, r, _, cx| {
-                if state.current_model().is_some_and(|m| m.name == name) {
-                    state.reasoning = r.ok().flatten();
-                    cx.notify();
-                }
-            },
-        );
+                .await;
+        });
     }
 
     fn save_settings(
@@ -981,8 +702,7 @@ impl Kohami {
             self.apply_theme(window, cx);
         }
         if model_changed {
-            self.reasoning = None;
-            self.load_reasoning(window, cx);
+            self.clear_unsupported_reasoning();
         }
         if voice_changed {
             self.stop_audio();
