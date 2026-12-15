@@ -247,7 +247,7 @@ impl Kohami {
                     label(id,text).aria_selected(s.theme==id).when(s.theme==id,|b|b.bg(p.elevated)).on_click(cx.listener(move|s,_,w,c|s.change_theme(id,w,c)))))))
                 .child(line(p)).child(setting(p,"Font family","Use your platform font or choose a bundled typeface.",row().flex_wrap().children(theme::FONTS.map(|(id,text)|
                     label(id,text).aria_selected(s.font==id).when(s.font==id,|b|b.bg(p.elevated)).on_click(cx.listener(move|s,_,w,c|s.change_font(id,w,c)))))))
-                .child(line(p)).child(setting(p,"Reduced motion","Use static call status instead of a changing level meter.",label("reduced-motion",if s.reduced_motion{"On"}else{"Off"}).toggled(s.reduced_motion).on_click(cx.listener(|s,_,w,c|s.toggle_reduced(w,c))))))
+                .child(line(p)).child(setting(p,"Reduced motion","Skip animations and show a static call indicator.",label("reduced-motion",if s.reduced_motion{"On"}else{"Off"}).toggled(s.reduced_motion).on_click(cx.listener(|s,_,w,c|s.toggle_reduced(w,c))))))
                 .child(card(p).p_4().gap_2().child(caption("Keyboard shortcuts",p)).children([("New chat","Ctrl+N"),("Search","Ctrl+F"),("Toggle history","Ctrl+B"),("Settings","Ctrl+,"),("Send / new line","Enter / Shift+Enter")].map(|(name,shortcut)|row().justify_between().child(name).child(key(shortcut,p))))),
             Section::Agent => self.render_agent_settings(p, cx),
             Section::Models=>col().gap_3().child(caption("Models",p)).child(sub("Models run through Ollama at 127.0.0.1. Use OLLAMA_NO_CLOUD=1 to disable cloud features in Ollama.",p))
@@ -418,7 +418,7 @@ impl Kohami {
             .items_center()
             .justify_center()
             .p_4()
-            .child(
+            .child(panel_entrance(
                 card(p)
                     .w_full()
                     .max_w(px(460.))
@@ -430,7 +430,8 @@ impl Kohami {
                         d.child(Input::new(&self.edit).aria_label(input))
                     })
                     .child(buttons),
-            )
+                (ElementId::from("dialog-entrance"), name),
+            ))
             .focus_trap("kohami-dialog", &self.modal_focus)
             .into_any_element()
     }

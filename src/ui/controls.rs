@@ -2,10 +2,43 @@ use super::*;
 
 impl Kohami {
     pub(super) fn toggle_history(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if window.viewport_size().width < px(820.) {
-            self.compact_rail = !self.compact_rail;
+        let compact = window.viewport_size().width < px(820.);
+        self.set_history_open(compact, !self.history_open(compact), cx);
+    }
+
+    pub(super) fn history_open(&self, compact: bool) -> bool {
+        if compact {
+            self.compact_rail
         } else {
-            self.rail_hidden = !self.rail_hidden;
+            !self.rail_hidden
+        }
+    }
+
+    pub(super) fn set_history_open(&mut self, compact: bool, open: bool, cx: &mut Context<Self>) {
+        let was_open = self.history_open(compact);
+        if was_open == open {
+            return;
+        }
+        let now = Instant::now();
+        self.rail_motion =
+            if cx.reduce_motion() || self.settings.as_ref().is_some_and(|s| s.reduced_motion) {
+                None
+            } else {
+                let from = self
+                    .rail_motion
+                    .and_then(|motion| motion.progress(compact, was_open, now))
+                    .unwrap_or(if was_open { 1. } else { 0. });
+                Some(RailMotion {
+                    compact,
+                    open,
+                    from,
+                    start: now,
+                })
+            };
+        if compact {
+            self.compact_rail = open;
+        } else {
+            self.rail_hidden = !open;
         }
         cx.notify();
     }
@@ -85,8 +118,8 @@ impl Kohami {
             self.agent_avatar = None;
             self.surface = Surface::Chat;
             self.restore_focus(window, cx);
-        } else if self.compact_rail {
-            self.compact_rail = false;
+        } else if window.viewport_size().width < px(820.) && self.compact_rail {
+            self.set_history_open(true, false, cx);
             self.focus_composer(window, cx);
         }
         cx.notify();

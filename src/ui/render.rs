@@ -15,7 +15,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 const CHAT_WIDTH: f32 = 720.;
-const CHAT_RAIL_WIDTH: f32 = 248.;
+
+struct RailResize;
+
+fn clamp_rail_width(width: Pixels, viewport: Pixels) -> Pixels {
+    let min = px(192.);
+    let max = (viewport - px(480.)).clamp(min, px(400.));
+    width.clamp(min, max)
+}
 
 fn label(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Button {
     Button::new(id).label(text).ghost().small()
@@ -61,6 +68,19 @@ fn row() -> Div {
 fn col() -> Div {
     div().flex().flex_col()
 }
+fn panel_entrance(panel: Div, id: impl Into<ElementId>) -> impl IntoElement {
+    panel.with_animation(
+        id,
+        Animation::new(Duration::from_millis(220)).with_easing(ease_out_cubic),
+        |panel, t| {
+            panel
+                .relative()
+                .top(px(8. * (1. - t)))
+                .opacity(0.8 + 0.2 * t)
+        },
+    )
+}
+
 fn heading(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(22.))
@@ -115,12 +135,13 @@ impl Render for Kohami {
             self.settings.as_ref().map_or("mocha", |s| s.theme.as_str()),
             window.appearance(),
         );
-        let compact = window.viewport_size().width < px(820.);
+        let viewport = window.viewport_size().width;
+        let compact = viewport < px(820.);
         let content = if let Some(setup) = &self.onboarding {
             self.render_onboarding(setup, p, window, cx)
         } else {
             match self.surface {
-                Surface::Chat => self.render_chat(p, compact, cx),
+                Surface::Chat => self.render_chat(p, compact, window, cx),
                 Surface::Search => self.render_search(p, cx),
                 Surface::Settings => self.render_settings(p, compact, window, cx),
             }
@@ -209,12 +230,14 @@ impl Kohami {
         agent_mark(p, size, self.agent_display_name(), self.avatar.as_ref())
     }
 
-    fn render_chat(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        let show_rail = if compact {
-            self.compact_rail
-        } else {
-            !self.rail_hidden
-        };
+    fn render_chat(
+        &self,
+        p: Palette,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let show_rail = self.history_open(compact);
         let title = self
             .pages
             .iter()
@@ -259,7 +282,10 @@ impl Kohami {
                             .child(
                                 clipped(title.to_owned())
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(15.)),
+                                    .text_size(px(15.))
+                                    // Center the visible text against the icon, not the line box.
+                                    .relative()
+                                    .bottom(px(1.)),
                             ),
                     )
                     .child(
@@ -477,33 +503,112 @@ impl Kohami {
                     .child(self.render_composer(view, p, cx)),
             );
         }
-        let mut layout = div().relative().flex().size_full().min_w_0();
-        if show_rail && !compact {
-            layout = layout.child(self.render_rail(p, cx));
+        let progress = self.rail_motion.and_then(|motion| {
+            if cx.reduce_motion() || self.settings.as_ref().is_some_and(|s| s.reduced_motion) {
+                return None;
+            }
+            motion.progress(compact, show_rail, Instant::now())
+        });
+        if progress.is_some() {
+            window.request_animation_frame();
         }
-        layout = layout.child(main);
-        if show_rail && compact {
-            layout = layout.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .bg(gpui_kit::black().opacity(0.42))
-                    .child(self.render_rail(p, cx))
-                    .child(div().id("rail-dismiss").size_full().on_click(cx.listener(
-                        |s, _, _, c| {
-                            s.compact_rail = false;
-                            c.notify();
-                        },
-                    ))),
-            );
+        let mut layout = div().relative().flex().size_full().min_w_0();
+        if !show_rail && progress.is_none() {
+            return layout.child(main).into_any_element();
+        }
+
+        let width = if compact {
+            DEFAULT_RAIL_WIDTH
+        } else {
+            clamp_rail_width(self.rail_width, window.viewport_size().width)
+        };
+        let rail = self.render_rail(width, p, cx);
+        // Clip a full-width rail so its contents slide without reflowing.
+        let rail = if let Some(progress) = progress {
+            div()
+                .relative()
+                .w(width * progress)
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(rail.absolute().right_0().top_0())
+                .into_any_element()
+        } else {
+            rail.into_any_element()
+        };
+        if compact {
+            layout =
+                layout.child(main).child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .bg(gpui_kit::black().opacity(0.42 * progress.unwrap_or(1.)))
+                        .child(rail)
+                        .child(div().id("rail-dismiss").size_full().on_click(
+                            cx.listener(|s, _, _, c| s.set_history_open(true, false, c)),
+                        )),
+                );
+        } else {
+            // Let the chat follow the clipped edge instead of jumping at either endpoint.
+            layout = layout.child(rail).child(main);
+            if progress.is_none() {
+                layout = layout.child(self.render_rail_divider(width, p, cx));
+            }
         }
         layout.into_any_element()
     }
 
-    fn render_rail(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn render_rail_divider(
+        &self,
+        width: Pixels,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let weak = cx.weak_entity();
+        div()
+            .id("chat-rail-divider")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(width - px(4.))
+            .w(px(8.))
+            .block_mouse_except_scroll()
+            .cursor_col_resize()
+            .hover(|style| style.bg(p.accent.opacity(0.25)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, event: &MouseDownEvent, _, _| {
+                    s.rail_grab_offset = width - event.position.x;
+                }),
+            )
+            .on_drag(RailResize, move |_, _, window, cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    s.resize_rail(window.mouse_position().x, window, cx);
+                });
+                cx.new(|_| Empty)
+            })
+            .on_drag_move(
+                cx.listener(|s, event: &DragMoveEvent<RailResize>, window, cx| {
+                    s.resize_rail(event.event.position.x, window, cx);
+                }),
+            )
+    }
+
+    fn resize_rail(&mut self, pointer: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let width = clamp_rail_width(
+            pointer + self.rail_grab_offset,
+            window.viewport_size().width,
+        );
+        if width != self.rail_width {
+            self.rail_width = width;
+            cx.notify();
+        }
+    }
+
+    fn render_rail(&self, width: Pixels, p: Palette, cx: &mut Context<Self>) -> Div {
         let rail = col()
-            .w(px(CHAT_RAIL_WIDTH))
+            .w(width)
             .flex_shrink_0()
             .h_full()
             .border_r_1()
@@ -656,7 +761,11 @@ impl Kohami {
                     .ghost()
                     .small()
                     .size(px(32.))
-                    .icon(Icon::from(IconName::Ellipsis))
+                    .icon(Icon::from(IconName::Ellipsis).when(
+                        panel == Panel::ChatOptions,
+                        // Match the sidebar glyph's 20-unit ink width; the ellipsis spans 18.
+                        |icon| icon.transform(Transformation::scale(size(20. / 18., 1.))),
+                    ))
                     .accessibility_label("Chat options")
                     .aria_expanded(open),
             )
@@ -879,4 +988,59 @@ pub(super) fn setting(
                 .child(sub(details, p)),
         )
         .child(controls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_RAIL_WIDTH, Instant, RailMotion, clamp_rail_width, px};
+
+    #[test]
+    fn sidebar_reverses_from_its_current_position() {
+        let start = Instant::now();
+        let opening = RailMotion {
+            compact: false,
+            open: true,
+            from: 0.,
+            start,
+        };
+        let midpoint = start + RailMotion::DURATION / 2;
+        let position = opening.progress(false, true, midpoint).unwrap();
+        assert_eq!(position, 0.5);
+        let early = opening
+            .progress(false, true, start + RailMotion::DURATION / 10)
+            .unwrap();
+        let late = opening
+            .progress(false, true, start + RailMotion::DURATION * 9 / 10)
+            .unwrap();
+        assert!(early > 0. && early < 0.1);
+        assert!(late > 0.9 && late < 1.);
+        assert_eq!(opening.progress(true, true, midpoint), None);
+        assert_eq!(opening.progress(false, false, midpoint), None);
+
+        let closing = RailMotion {
+            open: false,
+            from: position,
+            start: midpoint,
+            ..opening
+        };
+        assert_eq!(closing.progress(false, false, midpoint), Some(position));
+        let closing_midpoint = midpoint + RailMotion::DURATION / 2;
+        let position_after = closing.progress(false, false, closing_midpoint).unwrap();
+        assert!(position_after > 0. && position_after < position);
+        assert_eq!(
+            closing.progress(false, false, midpoint + RailMotion::DURATION),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_sidebar_stays_within_bounds_and_leaves_room_for_chat() {
+        assert_eq!(clamp_rail_width(px(0.), px(820.)), px(192.));
+        assert_eq!(
+            clamp_rail_width(DEFAULT_RAIL_WIDTH, px(820.)),
+            DEFAULT_RAIL_WIDTH
+        );
+        assert_eq!(clamp_rail_width(px(400.), px(820.)), px(340.));
+        assert_eq!(clamp_rail_width(px(500.), px(1100.)), px(400.));
+    }
 }

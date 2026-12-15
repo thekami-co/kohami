@@ -216,12 +216,8 @@ impl Kohami {
                     .line_height(px(if roomy { 44. } else { 36. }))
                     .child(title),
             )
-            .child(sub(intro, p).text_size(px(15.)).line_height(px(22.)))
-            .with_animation(
-                ("setup-heading", setup.transition),
-                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                |d, t| d.opacity(0.45 + 0.55 * t),
-            );
+            .child(sub(intro, p).text_size(px(15.)).line_height(px(22.)));
+        let heading = panel_entrance(heading, ("setup-heading", setup.transition));
         let controls = match setup.step {
             SetupStep::Ollama => self.render_ollama_setup(setup, p, cx),
             SetupStep::Agent => self.render_agent_setup(setup, p, cx),

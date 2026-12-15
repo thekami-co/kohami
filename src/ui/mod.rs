@@ -155,6 +155,35 @@ struct Active {
 
 type SettingsEdit = Box<dyn FnOnce(&mut Settings) + Send>;
 
+const DEFAULT_RAIL_WIDTH: Pixels = px(248.);
+
+#[derive(Clone, Copy)]
+struct RailMotion {
+    compact: bool,
+    open: bool,
+    from: f32,
+    start: Instant,
+}
+
+impl RailMotion {
+    const DURATION: Duration = Duration::from_millis(220);
+
+    fn progress(self, compact: bool, open: bool, now: Instant) -> Option<f32> {
+        let elapsed = now.saturating_duration_since(self.start);
+        if self.compact != compact || self.open != open || elapsed >= Self::DURATION {
+            return None;
+        }
+        let t = elapsed.as_secs_f32() / Self::DURATION.as_secs_f32();
+        let eased = ease_in_out(t);
+        let end = if open { 1. } else { 0. };
+        Some(self.from + (end - self.from) * eased)
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    1. - (1. - t).powi(3)
+}
+
 pub struct Kohami {
     runtime: tokio::runtime::Handle,
     db: Option<Db>,
@@ -189,6 +218,9 @@ pub struct Kohami {
     filter: Filter,
     rail_hidden: bool,
     compact_rail: bool,
+    rail_motion: Option<RailMotion>,
+    rail_width: Pixels,
+    rail_grab_offset: Pixels,
     return_focus: Option<FocusHandle>,
     closing: bool,
     saving_before_close: bool,
@@ -334,6 +366,9 @@ impl Kohami {
             filter: Filter::All,
             rail_hidden: false,
             compact_rail: false,
+            rail_motion: None,
+            rail_width: DEFAULT_RAIL_WIDTH,
+            rail_grab_offset: px(0.),
             return_focus: None,
             closing: false,
             saving_before_close: false,
