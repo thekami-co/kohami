@@ -1,0 +1,332 @@
+use super::*;
+
+impl Kohami {
+    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading_page
+            || self.surface != Surface::Chat
+            || self.modal.is_some()
+            || self.speech.call_active()
+        {
+            return;
+        }
+        let Some(chat) = self.chats.get(&self.page) else {
+            return;
+        };
+        if chat.draft.trim().is_empty() && chat.attachments.is_empty() {
+            return;
+        }
+        if !chat.attachments.is_empty() && self.current_model().is_some_and(|model| !model.vision) {
+            return;
+        }
+        if let Some(a) = &self.active {
+            if a.page != self.page {
+                self.open_modal(Modal::Busy, window, cx);
+            }
+            return;
+        }
+        let text = chat.draft.clone();
+        let rev = chat.revision;
+        self.start_turn(
+            text,
+            if self.speech.dictated {
+                "dictated"
+            } else {
+                "typed"
+            },
+            Some(rev),
+            None,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_turn(
+        &mut self,
+        text: String,
+        origin: &'static str,
+        revision: Option<i64>,
+        retry: Option<i64>,
+        speech: Option<mpsc::Sender<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(db), Ok(ollama), Some(settings), Some(view)) = (
+            self.db.clone(),
+            self.ollama.as_ref().cloned(),
+            self.settings.as_ref(),
+            self.chats.get(&self.page),
+        ) else {
+            return;
+        };
+        let Some(model) = self.current_model().map(|m| m.name.clone()) else {
+            self.panel = Panel::Models;
+            cx.notify();
+            return;
+        };
+        let page = self.page;
+        self.next_turn += 1;
+        let id = self.next_turn;
+        let cancel = CancellationToken::new();
+        let images: Vec<_> = if revision.is_some() {
+            view.attachments.iter().map(|a| a.png.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let count = images.len();
+        let request = chat::Request {
+            page,
+            id,
+            text: text.clone(),
+            origin,
+            model: model.clone(),
+            name: settings.name.clone(),
+            instructions: settings.system_prompt.clone(),
+            images,
+            revision,
+            retry,
+            skill: view.skill.clone(),
+            catalog: self.catalog.clone(),
+            folder: view.folder.clone(),
+            search: settings.web_search_enabled.then(|| chat::SearchPermission {
+                provider: self.provider(),
+                key: self.brave_key.clone(),
+                enabled: self.web_epoch.clone(),
+            }),
+            memory: settings.memory_enabled.then(|| self.memory_epoch.clone()),
+            cancel: cancel.clone(),
+            speech,
+        };
+        self.active = Some(Active {
+            page,
+            id,
+            answer: None,
+            first_text_at: None,
+            retry,
+            model,
+            origin,
+            submitted: text,
+            revision,
+            attachment_count: count,
+            cancel,
+            approval: None,
+            activities: Vec::new(),
+        });
+        self.panel = Panel::None;
+        let (send, mut recv) = mpsc::channel(32);
+        self.runtime.spawn(chat::run(request, db, ollama, send));
+        cx.spawn_in(window, async move |weak, cx| {
+            while let Some(event) = recv.recv().await {
+                if cx
+                    .update(|window, cx| {
+                        weak.update(cx, |state, cx| state.turn_event(id, event, window, cx))
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn turn_event(
+        &mut self,
+        id: u64,
+        event: chat::Event,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, chat::Event::Titled) {
+            self.reload_pages(window, cx);
+            return;
+        }
+        let Some(active) = self.active.as_mut().filter(|a| a.id == id) else {
+            return;
+        };
+        let page = active.page;
+        let shown = page == self.page && self.surface == Surface::Chat;
+        let mut notify = shown;
+        match event {
+            chat::Event::Titled => unreachable!(),
+            chat::Event::Committed {
+                user,
+                answer,
+                omitted,
+            } => {
+                active.answer = Some(answer);
+                if let Some(v) = self.chats.get_mut(&page) {
+                    if let Some(retry) = active.retry {
+                        if let Some(index) = v.rows.iter().position(|r| r.message.id == retry) {
+                            v.rows.remove(index);
+                            v.list.splice(index..index + 1, 0);
+                        }
+                    } else {
+                        v.append(Message {
+                            id: user,
+                            role: "user".into(),
+                            content: active.submitted.clone(),
+                            origin: active.origin.into(),
+                            status: "complete".into(),
+                            model: Some(active.model.clone()),
+                            has_images: active.attachment_count > 0,
+                        });
+                    }
+                    v.append(Message {
+                        id: answer,
+                        role: "assistant".into(),
+                        content: String::new(),
+                        origin: active.origin.into(),
+                        status: "pending".into(),
+                        model: Some(active.model.clone()),
+                        has_images: false,
+                    });
+                    v.note =
+                        omitted.then(|| "Earlier turns are outside this model's context.".into());
+                    v.skill = None;
+                    if let Some(revision) = active.revision {
+                        v.attachments
+                            .drain(..active.attachment_count.min(v.attachments.len()));
+                        if v.revision == revision {
+                            v.draft.clear();
+                            if page == self.page {
+                                self.updating_composer = true;
+                                self.composer
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                self.updating_composer = false;
+                            }
+                        }
+                    }
+                }
+                self.speech.dictated = false;
+                self.reload_pages(window, cx);
+            }
+            chat::Event::Delta(delta) => {
+                if let (Some(a), Some(v)) = (active.answer, self.chats.get_mut(&page)) {
+                    if !shown && let Some(row) = v.rows.iter_mut().find(|r| r.message.id == a) {
+                        row.markdown = None;
+                    }
+                    if !delta.is_empty() {
+                        active.first_text_at.get_or_insert_with(Instant::now);
+                    }
+                    v.replace_reply(a, &delta, true, cx);
+                }
+            }
+            chat::Event::Reset => {
+                if let (Some(a), Some(v)) = (active.answer, self.chats.get_mut(&page)) {
+                    v.replace_reply(a, "", false, cx);
+                }
+            }
+            chat::Event::Decision(detail, response) => {
+                if let chat::Decision::Search { query, .. } = &detail {
+                    self.decision_input
+                        .update(cx, |input, cx| input.set_value(query.clone(), window, cx));
+                }
+                if let chat::Decision::Memory {
+                    proposed: Some(text),
+                    ..
+                } = &detail
+                {
+                    self.decision_input
+                        .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                }
+                active.approval = Some(Pending { detail, response });
+                notify = true;
+            }
+            chat::Event::Activity(text) => {
+                active.approval = None;
+                active.activities.push(text);
+            }
+            chat::Event::Finished {
+                answer,
+                text,
+                status,
+                error,
+                save_error,
+                sources,
+            } => {
+                let activities = std::mem::take(&mut active.activities);
+                let origin = active.origin;
+                if let Some(v) = self.chats.get_mut(&page) {
+                    if v.rows
+                        .iter()
+                        .find(|r| r.message.id == answer)
+                        .is_some_and(|r| r.message.content != text)
+                    {
+                        v.replace_reply(answer, &text, false, cx);
+                    }
+                    if let Some(r) = v.rows.iter_mut().find(|r| r.message.id == answer) {
+                        r.message.status = status.into();
+                    }
+                    if !sources.is_empty() {
+                        v.sources.insert(answer, sources);
+                    }
+                    let notice = save_error.as_ref().map(|e| format!("Reply not saved: {e}"));
+                    v.note = notice
+                        .or(error)
+                        .or_else(|| activities.last().cloned())
+                        .or(v.note.take());
+                    if save_error.is_some() {
+                        v.unsaved.insert(answer, status);
+                    }
+                }
+                self.active = None;
+                if !shown {
+                    self.unread.insert(page);
+                }
+                notify = true;
+                if shown
+                    && status == "complete"
+                    && origin != "call"
+                    && self.settings.as_ref().is_some_and(|s| s.speak_replies)
+                {
+                    self.autoplay_reply(answer, text, window, cx);
+                }
+                if status != "complete" && origin == "call" {
+                    self.stop_audio();
+                }
+                if std::mem::take(&mut self.deferred_send) {
+                    self.submit(window, cx);
+                }
+            }
+            chat::Event::Rejected(error) => {
+                let is_call = active.origin == "call";
+                self.active = None;
+                if let Some(v) = self.chats.get_mut(&page) {
+                    v.note = Some(error);
+                }
+                if is_call {
+                    self.stop_audio();
+                }
+                if std::mem::take(&mut self.deferred_send) {
+                    self.submit(window, cx);
+                }
+                notify = true;
+            }
+        }
+        if notify {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn stop_turn(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.cancel.cancel();
+            active.approval = None;
+        }
+    }
+
+    pub(super) fn provider(&self) -> Provider {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.search_provider == "brave")
+        {
+            Provider::Brave
+        } else {
+            Provider::You
+        }
+    }
+}

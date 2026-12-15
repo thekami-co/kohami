@@ -1,0 +1,49 @@
+[package]
+name = "kohami"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+cap-std = "4"
+cap-fs-ext = "4"
+directories = "6"
+futures = "0.3"
+gpui-kit = { version = "=1.0.0", features = ["tree-sitter", "tree-sitter-rust", "tree-sitter-python", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-go", "tree-sitter-sql", "tree-sitter-html", "tree-sitter-css"] }
+gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+html-escape = "0.2"
+keyring = { version = "3.6", features = ["async-secret-service", "async-io", "crypto-rust", "windows-native"] }
+libc = "0.2"
+rmcp = { version = "0.11", features = ["client", "transport-streamable-http-client-reqwest"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rig-agent = { version = "=0.47.2", default-features = false }
+rig-core = { version = "=0.47.2", default-features = false }
+rig-reqwest = "0.47.2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+similar = "2"
+sse-stream = "0.2"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+unicode-segmentation = "1"
+cpal = "0.15"
+ringbuf = "0.4"
+rubato = "0.16"
+webrtc-vad = "0.4"
+markdown = "1"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

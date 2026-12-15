@@ -1,0 +1,12 @@
+{
+  "base_url": "https://huggingface.co/eschmidbauer/parakeet-unified-en-0.6b-onnx/resolve",
+  "revision": "7a16ff98b72e5b0beba6f182a5357c704d977b15",
+  "license": "NVIDIA Open Model License: https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/",
+  "files": [
+    { "name": "encoder.onnx", "bytes": 41901475, "sha256": "50083dd0b2af503b87ea8fcf9fd7d7dc15dda3130e4113017c8b37ed00418ba4" },
+    { "name": "encoder.onnx.data", "bytes": 2437091328, "sha256": "c054b2932ee13aa39ed84982a399822f3193311fb6fd8e1e204566722614bd87" },
+    { "name": "decoder_joint.onnx", "bytes": 7721, "sha256": "ecf068008e3762f8601168c983433ef9e913c685fdaf8ee63882a5d6278f0556" },
+    { "name": "decoder_joint.onnx.data", "bytes": 35772420, "sha256": "dda5c696945373bf9099c5c2fdd092b5c978d03ab79734a9f5623e527f5509ff" },
+    { "name": "tokenizer.model", "bytes": 251056, "sha256": "07d4e5a63840a53ab2d4d106d2874768143fb3fbdd47938b3910d2da05bfb0a9" }
+  ]
+}

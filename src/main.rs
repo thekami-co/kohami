@@ -1,0 +1,73 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+mod chat;
+mod completion;
+mod ollama;
+mod store;
+mod tools;
+mod ui;
+mod voice;
+
+use gpui_kit::*;
+use std::borrow::Cow;
+
+gpui_kit::assets::icon_assets!(
+    ChatIcons,
+    [
+        Brain, Download, Image, Phone, Pin, PinOff, Plug, RefreshCw, SquarePen, Trash, Volume2, X
+    ]
+);
+
+struct KohamiAssets;
+impl AssetSource for KohamiAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        match ChatIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ChatIcons.list(path)?);
+        Ok(paths)
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let handle = runtime.handle().clone();
+    gpui_kit::application()
+        .with_assets(KohamiAssets)
+        .run(move |cx| {
+            let _ = cx.text_system().add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono.ttf")),
+            ]);
+            gpui_kit::init(cx);
+            ui::bind_keys(cx);
+            let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(640.), px(480.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Kohami".into()),
+                        ..Default::default()
+                    }),
+                    app_id: Some("app.kohami.Kohami".into()),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| ui::Kohami::new(handle, window, cx)),
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+    Ok(())
+}

@@ -1,0 +1,882 @@
+mod composer;
+mod onboarding;
+mod settings;
+mod transcript;
+
+use super::*;
+use gpui_kit::base::{Disableable as _, FocusTrapElement as _, Selectable as _};
+use gpui_kit::component::{
+    Icon, IconName, Sizable, Theme,
+    button::{Button, ButtonVariants},
+    input::{Input, Textarea},
+    popover::Popover,
+    text::{TextView, TextViewStyle},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+
+const CHAT_WIDTH: f32 = 720.;
+const CHAT_RAIL_WIDTH: f32 = 248.;
+
+fn label(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Button {
+    Button::new(id).label(text).ghost().small()
+}
+fn icon(id: impl Into<ElementId>, glyph: &'static str, text: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(Icon::empty().path(glyph))
+        .accessibility_label(text)
+        .tooltip(text)
+}
+fn dropdown(id: impl Into<ElementId>, anchor: Anchor, width: f32, p: Palette) -> Popover {
+    Popover::new(id)
+        .anchor(anchor)
+        .offset(px(8.))
+        .w(px(width))
+        .p_3()
+        .bg(p.elevated)
+}
+
+fn menu_row(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .h_auto()
+        .min_h(px(36.))
+        .px_3()
+        .py_2()
+        .w_full()
+        .justify_start()
+}
+
+fn primary(id: &'static str, text: &'static str) -> Button {
+    Button::new(id).label(text).primary().small()
+}
+fn line(p: Palette) -> Div {
+    div().w_full().h(px(1.)).bg(p.line)
+}
+fn row() -> Div {
+    div().flex().items_center().gap_2()
+}
+fn col() -> Div {
+    div().flex().flex_col()
+}
+fn heading(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(22.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+fn sub(text: impl Into<SharedString>, p: Palette) -> Div {
+    div()
+        .text_size(px(13.))
+        .text_color(p.muted)
+        .child(text.into())
+}
+fn caption(text: &'static str, p: Palette) -> Div {
+    div()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.muted)
+        .child(text)
+}
+fn centered(max: f32, compact: bool) -> Div {
+    col()
+        .w_full()
+        .max_w(px(max))
+        .mx_auto()
+        .px(px(if compact { 16. } else { 20. }))
+}
+fn chat_lane(compact: bool) -> Div {
+    let gutter = if compact { 16. } else { 24. };
+    centered(CHAT_WIDTH + 2. * gutter, compact).px(px(gutter))
+}
+fn card(p: Palette) -> Div {
+    col()
+        .rounded(px(12.))
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.line)
+}
+fn key(text: &'static str, p: Palette) -> Div {
+    div()
+        .font_family("JetBrains Mono")
+        .text_size(px(11.))
+        .text_color(p.muted)
+        .child(text)
+}
+fn clipped(text: impl Into<SharedString>) -> Div {
+    div().truncate().min_w_0().child(text.into())
+}
+
+impl Render for Kohami {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::resolve(
+            self.settings.as_ref().map_or("mocha", |s| s.theme.as_str()),
+            window.appearance(),
+        );
+        let compact = window.viewport_size().width < px(820.);
+        let content = if let Some(setup) = &self.onboarding {
+            self.render_onboarding(setup, p, window, cx)
+        } else {
+            match self.surface {
+                Surface::Chat => self.render_chat(p, compact, cx),
+                Surface::Search => self.render_search(p, cx),
+                Surface::Settings => self.render_settings(p, compact, window, cx),
+            }
+        };
+        div()
+            .id("kohami")
+            .key_context("Kohami")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(p.canvas)
+            .text_color(p.ink)
+            .font_family(Theme::global(cx).font_family.clone())
+            .text_size(px(14.))
+            .line_height(rems(1.45))
+            .on_action(cx.listener(|s, _: &NewChat, w, c| {
+                if s.modal.is_none() && s.onboarding.is_none() {
+                    s.new_chat(w, c)
+                }
+            }))
+            .on_action(cx.listener(|s, _: &HistorySearch, w, c| {
+                if s.modal.is_none() && s.onboarding.is_none() {
+                    s.open_search(w, c)
+                }
+            }))
+            .on_action(cx.listener(|s, _: &OpenSettings, w, c| {
+                if s.modal.is_none() && s.onboarding.is_none() {
+                    s.open_settings(Section::Appearance, w, c)
+                }
+            }))
+            .on_action(cx.listener(|s, _: &ToggleHistory, w, c| {
+                if s.modal.is_none() && s.onboarding.is_none() {
+                    s.toggle_history(w, c)
+                }
+            }))
+            .on_action(cx.listener(|s, _: &GoBack, w, c| {
+                if s.onboarding.is_none() || s.modal.is_some() {
+                    s.back(w, c);
+                }
+            }))
+            .child(content)
+            .children(
+                self.modal
+                    .as_ref()
+                    .map(|modal| self.render_modal(modal, p, cx)),
+            )
+    }
+}
+
+fn agent_mark(p: Palette, size: f32, name: &str, avatar: Option<&Arc<gpui_kit::Image>>) -> Div {
+    let radius = px(size * 0.25);
+    let mark = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(radius)
+        .bg(p.accent.opacity(0.14))
+        .text_color(p.accent)
+        .font_weight(FontWeight::SEMIBOLD);
+    if let Some(image) = avatar {
+        mark.child(
+            img(image.clone())
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .rounded(radius),
+        )
+    } else {
+        mark.child(
+            name.chars()
+                .next()
+                .unwrap_or('K')
+                .to_uppercase()
+                .to_string(),
+        )
+    }
+}
+
+impl Kohami {
+    fn agent_display_name(&self) -> &str {
+        self.settings.as_ref().map_or("Kohami", |s| s.name.as_str())
+    }
+
+    fn mark(&self, p: Palette, size: f32) -> Div {
+        agent_mark(p, size, self.agent_display_name(), self.avatar.as_ref())
+    }
+
+    fn render_chat(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let show_rail = if compact {
+            self.compact_rail
+        } else {
+            !self.rail_hidden
+        };
+        let title = self
+            .pages
+            .iter()
+            .find(|page| page.id == self.page)
+            .map_or("New chat", |page| page.title.as_str());
+        let model = self.current_model();
+        let model_text = model.map_or("Choose model", |m| m.name.as_str());
+        let loading = self.db.is_none() && self.db_error.is_none();
+        let view = self.chats.get(&self.page);
+        let mut main = col()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(
+                row()
+                    .h(px(56.))
+                    .flex_shrink_0()
+                    .justify_between()
+                    .px(px(if compact { 16. } else { 24. }))
+                    .bg(p.surface)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        row()
+                            .min_w_0()
+                            .child(
+                                icon(
+                                    "toggle-history",
+                                    "icons/panel-left.svg",
+                                    if show_rail {
+                                        "Hide chat history"
+                                    } else {
+                                        "Show chat history"
+                                    },
+                                )
+                                .size(px(32.))
+                                .aria_expanded(show_rail)
+                                .on_click(cx.listener(|s, _, w, c| s.toggle_history(w, c))),
+                            )
+                            .child(
+                                clipped(title.to_owned())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(15.)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_shrink_0()
+                            .child({
+                                let open = self.panel == Panel::Models;
+                                let weak = cx.weak_entity();
+                                dropdown("model-picker", Anchor::TopRight, 360., p)
+                                    .open(open)
+                                    .track_focus(&self.model_query.read(cx).focus_handle(cx))
+                                    .on_open_change(move |open, window, cx| {
+                                        let _ = weak.update(cx, |s, cx| {
+                                            if *open {
+                                                s.panel = Panel::Models;
+                                                s.model_query.update(cx, |input, cx| {
+                                                    input.set_value("", window, cx);
+                                                });
+                                            } else if s.panel == Panel::Models {
+                                                s.panel = Panel::None;
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .trigger(
+                                        Button::new("model-picker-trigger")
+                                            .ghost()
+                                            .small()
+                                            .h(px(32.))
+                                            .px_3()
+                                            .accessibility_label(format!("Model: {model_text}"))
+                                            .aria_expanded(open)
+                                            .child(
+                                                row()
+                                                    .gap_2()
+                                                    .child(div().size(px(6.)).rounded_full().bg(
+                                                        if model.is_some() {
+                                                            p.accent
+                                                        } else {
+                                                            p.attention
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        clipped(model_text.to_owned())
+                                                            .max_w(px(if compact {
+                                                                126.
+                                                            } else {
+                                                                175.
+                                                            }))
+                                                            .text_size(px(12.)),
+                                                    )
+                                                    .child(
+                                                        Icon::from(IconName::ChevronDown).small(),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(open, |menu| {
+                                        menu.child(self.render_model_dropdown(p, cx))
+                                    })
+                            })
+                            .child(self.chat_options(self.page, Panel::ChatOptions, p, cx)),
+                    ),
+            )
+            .when_some(
+                self.active.as_ref().filter(|a| a.page != self.page),
+                |main, a| {
+                    let id = a.page;
+                    let name = self
+                        .pages
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.title.as_str())
+                        .unwrap_or("Another chat");
+                    main.child(
+                        row()
+                            .justify_between()
+                            .px_5()
+                            .py_2()
+                            .bg(p.surface)
+                            .border_b_1()
+                            .border_color(p.line)
+                            .child(
+                                row()
+                                    .min_w_0()
+                                    .child(div().size(px(7.)).rounded_full().bg(p.attention))
+                                    .child(clipped(format!(
+                                        "{name} · {}",
+                                        if a.approval.is_some() {
+                                            "Decision needed"
+                                        } else {
+                                            "Replying in background"
+                                        }
+                                    ))),
+                            )
+                            .child(label("view-background", "View reply").on_click(
+                                cx.listener(move |s, _, w, c| s.show_page(id, None, w, c)),
+                            )),
+                    )
+                },
+            );
+        if loading || self.loading_page {
+            main = main.child(
+                col()
+                    .flex_1()
+                    .justify_center()
+                    .items_center()
+                    .child(sub("Opening chat…", p)),
+            );
+        } else if let Some(error) = &self.db_error {
+            main = main.child(
+                col().flex_1().justify_center().child(
+                    centered(600., compact)
+                        .gap_3()
+                        .child(heading("Couldn’t open local data"))
+                        .child(sub(error.clone(), p))
+                        .child(
+                            row().child(
+                                primary("retry-db", "Retry")
+                                    .on_click(cx.listener(|s, _, w, c| s.open_store(w, c))),
+                            ),
+                        ),
+                ),
+            );
+        } else if view.is_some_and(|v| !v.rows.is_empty()) {
+            let view = view.expect("checked above");
+            let list_state = view.list.clone();
+            let weak = cx.weak_entity();
+            let page = self.page;
+            main = main
+                .when(view.older, |m| {
+                    m.child(
+                        div().flex().justify_center().pt_1().child(
+                            label(
+                                "older",
+                                if view.loading_older {
+                                    "Loading…"
+                                } else {
+                                    "Load earlier messages"
+                                },
+                            )
+                            .on_click(cx.listener(|s, _, w, c| s.load_older(w, c))),
+                        ),
+                    )
+                })
+                .child(
+                    chat_lane(compact).flex_1().min_h_0().child(
+                        list(list_state, move |index, window, app| {
+                            weak.update(app, |s, c| s.message_row(page, index, p, window, c))
+                                .unwrap_or_else(|_| div().into_any_element())
+                        })
+                        .w_full()
+                        .flex_1()
+                        .min_h_0(),
+                    ),
+                )
+                .when(!view.list.is_following_tail(), |m| {
+                    m.child(div().flex().justify_center().child(
+                        label("jump-latest", "Jump to latest").on_click(cx.listener(
+                            |s, _, _, c| {
+                                if let Some(v) = s.chats.get(&s.page) {
+                                    v.list.set_follow_mode(FollowMode::Tail);
+                                    v.list.scroll_to_end();
+                                }
+                                c.notify();
+                            },
+                        )),
+                    ))
+                });
+        } else {
+            main = main.child(
+                col()
+                    .flex_1()
+                    .min_h_0()
+                    .justify_center()
+                    .items_center()
+                    .child(
+                    centered(460., compact)
+                        .items_center()
+                        .gap_3()
+                        .child(self.mark(p, 56.))
+                        .child(heading("Start a conversation"))
+                        .child(
+                            sub(
+                                "Type a message, then press Enter to send. Your conversations stay on this device.",
+                                p,
+                            )
+                            .text_center(),
+                        ),
+                ),
+            );
+        }
+        if let Some(view) = view {
+            main = main.child(
+                chat_lane(compact)
+                    .relative()
+                    .pb_6()
+                    .pt_2()
+                    .gap_2()
+                    .when_some(view.note.as_ref(), |c, n| c.child(sub(n.clone(), p)))
+                    .when_some(
+                        self.active
+                            .as_ref()
+                            .filter(|r| r.page == self.page)
+                            .and_then(|a| a.activities.last()),
+                        |c, n| c.child(sub(n.clone(), p)),
+                    )
+                    .when_some(
+                        self.active
+                            .as_ref()
+                            .filter(|a| a.page == self.page)
+                            .and_then(|a| a.approval.as_ref()),
+                        |c, a| c.child(self.render_approval(a, p, cx)),
+                    )
+                    .when_some(self.model_status(p, cx), |c, status| c.child(status))
+                    .child(self.render_composer(view, p, cx)),
+            );
+        }
+        let mut layout = div().relative().flex().size_full().min_w_0();
+        if show_rail && !compact {
+            layout = layout.child(self.render_rail(p, cx));
+        }
+        layout = layout.child(main);
+        if show_rail && compact {
+            layout = layout.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .bg(gpui_kit::black().opacity(0.42))
+                    .child(self.render_rail(p, cx))
+                    .child(div().id("rail-dismiss").size_full().on_click(cx.listener(
+                        |s, _, _, c| {
+                            s.compact_rail = false;
+                            c.notify();
+                        },
+                    ))),
+            );
+        }
+        layout.into_any_element()
+    }
+
+    fn render_rail(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let rail = col()
+            .w(px(CHAT_RAIL_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .border_r_1()
+            .border_color(p.line)
+            .bg(p.rail)
+            .p_3()
+            .gap_3()
+            .child(
+                row()
+                    .h(px(40.))
+                    .justify_between()
+                    .px_1()
+                    .child(
+                        clipped(self.agent_display_name().to_owned())
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        row()
+                            .gap(px(2.))
+                            .flex_shrink_0()
+                            .child(
+                                icon("search-chats", "icons/search.svg", "Search chats · Ctrl+K")
+                                    .size(px(32.))
+                                    .on_click(cx.listener(|s, _, w, c| s.open_search(w, c))),
+                            )
+                            .child(
+                                icon("new-chat", "icons/square-pen.svg", "New chat · Ctrl+N")
+                                    .size(px(32.))
+                                    .on_click(cx.listener(|s, _, w, c| s.new_chat(w, c))),
+                            ),
+                    ),
+            );
+        let mut history = col()
+            .id("history")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_3();
+        for (pinned, section) in [(true, "PINNED"), (false, "RECENT")] {
+            let pages = self.pages.iter().filter(|page| page.pinned == pinned);
+            if pinned && pages.clone().next().is_none() {
+                continue;
+            }
+            let mut group = col().gap_1().child(caption(section, p).px_2().py_1());
+            for page in pages {
+                let id = page.id;
+                let active = self.active.as_ref().is_some_and(|a| a.page == id);
+                let unread = self.unread.contains(&id);
+                let draft = self.chats.get(&id).map_or(page.has_draft, |v| {
+                    !v.draft.is_empty() || !v.attachments.is_empty()
+                });
+                group = group.child(
+                    row()
+                        .justify_between()
+                        .rounded(px(8.))
+                        .gap_0()
+                        .px_1()
+                        .border_1()
+                        .border_color(gpui_kit::transparent_black())
+                        .when(id == self.page, |t| t.bg(p.surface).border_color(p.line))
+                        .child(
+                            Button::new(SharedString::from(format!("page-{id}")))
+                                .ghost()
+                                .small()
+                                .h(px(38.))
+                                .flex_1()
+                                .min_w_0()
+                                .justify_start()
+                                .aria_selected(id == self.page)
+                                .accessibility_label(format!(
+                                    "{}{}{}",
+                                    page.title,
+                                    if active {
+                                        ", replying"
+                                    } else if unread {
+                                        ", new reply"
+                                    } else {
+                                        ""
+                                    },
+                                    if draft { ", draft" } else { "" }
+                                ))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .min_w_0()
+                                        .when(active || unread, |r| {
+                                            r.child(
+                                                div()
+                                                    .size(px(7.))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(if active {
+                                                        p.attention
+                                                    } else {
+                                                        p.accent
+                                                    }),
+                                            )
+                                        })
+                                        .child(clipped(page.title.clone()).text_size(px(13.))),
+                                )
+                                .on_click(
+                                    cx.listener(move |s, _, w, c| s.show_page(id, None, w, c)),
+                                ),
+                        )
+                        .when(draft && id != self.page, |r| {
+                            r.child(key("Draft", p).mr_1())
+                        })
+                        .child(self.chat_options(id, Panel::Page(id), p, cx)),
+                );
+            }
+            history = history.child(group);
+        }
+        rail.child(history).child(line(p)).child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(
+                    label("settings", "Settings")
+                        .icon(Icon::empty().path("icons/settings.svg"))
+                        .on_click(
+                            cx.listener(|s, _, w, c| s.open_settings(Section::Appearance, w, c)),
+                        ),
+                )
+                .child(key("Ctrl+,", p).px_2()),
+        )
+    }
+
+    fn chat_options(&self, id: i64, panel: Panel, p: Palette, cx: &mut Context<Self>) -> Popover {
+        let open = self.panel == panel;
+        let weak = cx.weak_entity();
+        let menu_id: ElementId = if panel == Panel::ChatOptions {
+            "chat-options".into()
+        } else {
+            SharedString::from(format!("options-{id}")).into()
+        };
+        dropdown(menu_id, Anchor::TopRight, 208., p)
+            .open(open)
+            .on_open_change(move |open, _, cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    if *open {
+                        s.panel = panel;
+                    } else if s.panel == panel {
+                        s.panel = Panel::None;
+                    }
+                    cx.notify();
+                });
+            })
+            .trigger(
+                Button::new("chat-options-trigger")
+                    .ghost()
+                    .small()
+                    .size(px(32.))
+                    .icon(Icon::from(IconName::Ellipsis))
+                    .accessibility_label("Chat options")
+                    .aria_expanded(open),
+            )
+            .when(open, |menu| {
+                let pinned = self.pages.iter().any(|page| page.id == id && page.pinned);
+                let action = |id, text, icon| {
+                    menu_row(id)
+                        .accessibility_label(text)
+                        .child(row().w_full().child(Icon::from(icon).small()).child(text))
+                };
+                use gpui_kit::assets::IconName as Glyph;
+                menu.child(
+                    col()
+                        .gap_1()
+                        .child(action("rename-chat", "Rename", Glyph::SquarePen).on_click(
+                            cx.listener(move |s, _, w, c| s.open_modal(Modal::Rename(id), w, c)),
+                        ))
+                        .child(
+                            action(
+                                "pin-chat",
+                                if pinned { "Unpin" } else { "Pin" },
+                                if pinned { Glyph::PinOff } else { Glyph::Pin },
+                            )
+                            .on_click(cx.listener(move |s, _, w, c| s.pin(id, !pinned, w, c))),
+                        )
+                        .child(
+                            action("export-chat", "Export Markdown", Glyph::Download)
+                                .on_click(cx.listener(move |s, _, w, c| s.export(id, w, c))),
+                        )
+                        .child(
+                            action("delete-chat", "Delete chat", Glyph::Trash)
+                                .text_color(p.danger)
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    s.open_modal(Modal::Delete(id), w, c)
+                                })),
+                        ),
+                )
+            })
+    }
+
+    fn model_status(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        if self.current_model().is_some() && self.model_progress.is_none() {
+            return None;
+        }
+        let status = row()
+            .justify_between()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.surface)
+            .px_3()
+            .py_2();
+        if let Some(progress) = &self.model_progress {
+            return Some(status.child(sub(progress.clone(), p)).child(
+                label("cancel-model", "Cancel").on_click(cx.listener(|s, _, _, c| {
+                    if let Some(x) = &s.model_install {
+                        x.cancel();
+                    }
+                    c.notify();
+                })),
+            ));
+        }
+        if self.refreshing {
+            return Some(status.child(sub("Checking local models…", p)));
+        }
+        if let Some(error) = &self.model_error {
+            return Some(
+                status
+                    .child(col().flex_1().min_w_0().child(sub(error.clone(), p)))
+                    .child(
+                        label("ollama-install", "Install Ollama")
+                            .on_click(|_, _, cx| cx.open_url("https://ollama.com/download")),
+                    )
+                    .child(
+                        label("retry-models", "Retry")
+                            .on_click(cx.listener(|s, _, w, c| s.refresh_models(w, c))),
+                    ),
+            );
+        }
+        Some(
+            status
+                .child(sub("No compatible local model is installed.", p))
+                .child(
+                    label("install-small", "Install Qwen3 1.7B").on_click(
+                        cx.listener(|s, _, w, c| s.open_modal(Modal::InstallModel, w, c)),
+                    ),
+                ),
+        )
+    }
+
+    fn render_models(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> Div {
+        centered(800., compact).pt_2().child(
+            card(p)
+                .p_3()
+                .gap_2()
+                .child(
+                    row()
+                        .justify_between()
+                        .child(caption("Local models", p))
+                        .child(
+                            label("refresh-model-list", "Refresh")
+                                .on_click(cx.listener(|s, _, w, c| s.refresh_models(w, c))),
+                        ),
+                )
+                .child(self.model_rows("", false, p, cx)),
+        )
+    }
+
+    fn render_model_dropdown(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let value = self.model_query.read(cx).value();
+        col()
+            .gap_2()
+            .child(
+                Input::new(&self.model_query)
+                    .prefix(Icon::from(IconName::Search).small().text_color(p.muted))
+                    .aria_label("Search models")
+                    .suffix(
+                        icon(
+                            "refresh-model-picker",
+                            "icons/refresh-cw.svg",
+                            "Refresh models",
+                        )
+                        .size(px(24.))
+                        .disabled(self.refreshing || self.ollama.is_err())
+                        .on_click(cx.listener(|s, _, w, c| s.refresh_models(w, c))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("model-results")
+                    .max_h(px(256.))
+                    .overflow_y_scroll()
+                    .child(if self.models.is_empty() && self.refreshing {
+                        sub("Checking local models…", p).px_2().py_1()
+                    } else if self.models.is_empty() && self.model_error.is_some() {
+                        sub("Couldn’t load local models. Try refreshing again.", p)
+                            .px_2()
+                            .py_1()
+                    } else {
+                        self.model_rows(&value.trim().to_ascii_lowercase(), true, p, cx)
+                    }),
+            )
+    }
+
+    fn model_rows(&self, query: &str, picker: bool, p: Palette, cx: &mut Context<Self>) -> Div {
+        if self.models.is_empty() {
+            return sub("No local models installed", p).px_2().py_1();
+        }
+        let selected = self.current_model().map(|model| model.name.as_str());
+        let mut models = self
+            .models
+            .iter()
+            .filter(|model| query.is_empty() || model.name.to_ascii_lowercase().contains(query))
+            .peekable();
+        if models.peek().is_none() {
+            return sub("No matching models", p).px_2().py_1();
+        }
+        col()
+            .gap(px(if picker { 4. } else { 2. }))
+            .children(models.map(|model| {
+                let name = model.name.clone();
+                let checked = selected == Some(name.as_str());
+                let mut button = menu_row(SharedString::from(name.clone()));
+                if picker {
+                    button = button.selected(checked);
+                } else {
+                    button = button.h(px(32.)).px_2().py_0();
+                }
+                button
+                    .accessibility_label(name.clone())
+                    .aria_selected(checked)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .child(if picker {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .child(name.clone())
+                            } else {
+                                clipped(name.clone())
+                            })
+                            .when(picker || checked, |row| {
+                                row.child(div().w(px(16.)).flex_shrink_0().when(checked, |slot| {
+                                    slot.child(
+                                        Icon::from(IconName::Check).small().text_color(p.accent),
+                                    )
+                                }))
+                            }),
+                    )
+                    .on_click(
+                        cx.listener(move |s, _, w, c| s.select_model(Some(name.clone()), w, c)),
+                    )
+            }))
+    }
+}
+
+pub(super) fn setting(
+    p: Palette,
+    title: &str,
+    details: impl Into<SharedString>,
+    controls: impl IntoElement,
+) -> Div {
+    row()
+        .justify_between()
+        .flex_wrap()
+        .gap_3()
+        .p_3()
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(140.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.to_owned()),
+                )
+                .child(sub(details, p)),
+        )
+        .child(controls)
+}

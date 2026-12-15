@@ -1,0 +1,391 @@
+mod call;
+mod dictation;
+mod settings;
+
+use super::*;
+use crate::voice::{
+    Call, CallEvent, CallPhase, CallStatus, CustomVoice, Dictation, InstallProgress, InstallStage,
+    Pack, Playback, RvcTuning, SpeechText, Voice, worker::Worker,
+};
+use gpui_kit::component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+
+type AssistantVoice = (Voice, Option<(CustomVoice, RvcTuning)>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Dictation,
+    Read(i64),
+    Call,
+}
+
+enum DictationInstall {
+    Idle,
+    Running {
+        cancel: CancellationToken,
+        progress: InstallProgress,
+    },
+    Cancelled,
+    Failed(String),
+    Installed,
+}
+
+pub(super) struct Speech {
+    service: Option<Voice>,
+    dictation_offer: Result<(u64, u64), String>,
+    live: Option<(Mode, CancellationToken)>,
+    serial: u64,
+    dictate_stop: Option<CancellationToken>,
+    call: Option<Call>,
+    status: CallStatus,
+    meter: Option<Entity<Meter>>,
+    install: Option<(Pack, CancellationToken, InstallProgress)>,
+    dictation_install: DictationInstall,
+    pub dictated: bool,
+}
+
+impl Speech {
+    pub fn new() -> Self {
+        let service = store::data_dir().ok().map(Voice::new);
+        let dictation_offer = service
+            .as_ref()
+            .ok_or_else(|| "The app data folder isn’t available.".to_owned())
+            .and_then(|voice| {
+                voice
+                    .dictation_offer()
+                    .map(|offer| (offer.download_bytes, offer.disk_bytes))
+                    .map_err(|err| format!("{err:#}"))
+            });
+        Self {
+            service,
+            dictation_offer,
+            live: None,
+            serial: 0,
+            dictate_stop: None,
+            call: None,
+            status: CallStatus::default(),
+            meter: None,
+            install: None,
+            dictation_install: DictationInstall::Idle,
+            dictated: false,
+        }
+    }
+    pub fn active(&self) -> bool {
+        self.live.is_some()
+    }
+    pub fn call_active(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|(mode, _)| *mode == Mode::Call)
+    }
+    pub fn dictating(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|(mode, _)| *mode == Mode::Dictation)
+    }
+    pub(super) fn dictation_status(&self) -> Option<&'static str> {
+        if !self.dictating() {
+            return None;
+        }
+        Some(match &self.dictate_stop {
+            None => "Starting voice input · Esc to cancel",
+            Some(stop) if stop.is_cancelled() => "Transcribing…",
+            Some(_) => "Dictating · Stop to insert text, Esc to discard",
+        })
+    }
+    pub(super) fn local_voice_ready(&self) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|voice| voice.ready(Pack::Supertonic))
+    }
+
+    pub(super) fn voice_installing(&self) -> bool {
+        self.install.is_some()
+    }
+
+    pub(super) fn cancel_voice_install(&self) {
+        if let Some((_, cancel, _)) = &self.install {
+            cancel.cancel();
+        }
+    }
+
+    pub fn dictation_ready(&self) -> bool {
+        self.service.as_ref().is_some_and(Voice::dictation_ready)
+    }
+    pub(super) fn dictation_installing(&self) -> bool {
+        matches!(self.dictation_install, DictationInstall::Running { .. })
+    }
+    pub fn cancel_dictation_install(&self) {
+        if let DictationInstall::Running { cancel, .. } = &self.dictation_install {
+            cancel.cancel();
+        }
+    }
+    pub fn playing(&self, id: i64) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|(mode, _)| *mode == Mode::Read(id))
+    }
+    fn activate(&mut self, mode: Mode) -> (u64, CancellationToken) {
+        self.serial += 1;
+        let token = CancellationToken::new();
+        self.live = Some((mode, token.clone()));
+        (self.serial, token)
+    }
+}
+
+struct Meter {
+    rms: f32,
+    color: Hsla,
+    reduced: bool,
+}
+impl Render for Meter {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let strength = if self.reduced {
+            0.35
+        } else {
+            (self.rms * 4.).clamp(0., 1.)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(24.))
+            .children([0.45, 0.85, 1., 0.6].map(|height| {
+                div()
+                    .w(px(4.))
+                    .h(px(4. + height * strength * 18.))
+                    .rounded(px(2.))
+                    .bg(self.color)
+            }))
+    }
+}
+
+impl Kohami {
+    pub(super) fn stop_audio(&mut self) {
+        if self.speech.call_active() && self.active.as_ref().is_some_and(|a| a.origin == "call") {
+            self.stop_turn();
+        }
+        if let Some((_, cancel)) = self.speech.live.take() {
+            cancel.cancel();
+        }
+        if let Some(call) = self.speech.call.take() {
+            call.end();
+        }
+        self.speech.dictate_stop = None;
+        self.speech.status = CallStatus::default();
+        self.speech.serial += 1;
+    }
+    fn assistant_voice_for(
+        &mut self,
+        interactive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AssistantVoice> {
+        let custom = if let Some(s) = self.settings.as_ref().filter(|s| s.rvc_enabled) {
+            let Some(voice) = s.rvc_model.as_deref().and_then(settings::resolve_voice) else {
+                if interactive {
+                    self.open_settings(Section::Voice, window, cx);
+                }
+                return None;
+            };
+            Some((voice, s.rvc_tuning))
+        } else {
+            None
+        };
+        let pack = if custom.is_some() {
+            Pack::Rvc
+        } else {
+            Pack::Supertonic
+        };
+        let Some(service) = self.speech.service.as_ref() else {
+            self.show_toast(ToastKind::Error, "The app data folder isn’t available.", cx);
+            return None;
+        };
+        if service.ready(pack) {
+            return Some((service.clone(), custom));
+        }
+        if interactive {
+            if self.speech.voice_installing() {
+                self.open_settings(Section::Voice, window, cx);
+            } else {
+                self.open_modal(Modal::InstallVoice(pack), window, cx);
+            }
+        }
+        None
+    }
+    pub(super) fn voice_offer(
+        &self,
+        pack: Pack,
+    ) -> (&'static str, String, &'static str, bool, &'static str) {
+        let (name, privacy) = match pack {
+            Pack::Supertonic => (
+                "Install Supertonic 3?",
+                "Supertonic runs on this device. Reply text is not sent to a service.",
+            ),
+            Pack::Rvc => (
+                "Install RVC voice support?",
+                "Microsoft Aria receives spoken text. RVC conversion runs on this device.",
+            ),
+        };
+        match Voice::offer(pack) {
+            Ok(offer) => {
+                let source = match pack {
+                    Pack::Supertonic => "Model: Supertone’s Supertonic 3 (Open RAIL-M).".to_owned(),
+                    Pack::Rvc => offer
+                        .sources
+                        .iter()
+                        .map(|s| format!("{} ({})", s.url, s.license))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+                (
+                    name,
+                    format!(
+                        "Download: {:.0} MB · Required disk space: {:.0} MB.\n{privacy}\n{source}",
+                        offer.download_bytes as f64 / 1e6,
+                        offer.disk_bytes as f64 / 1e6
+                    ),
+                    "Install",
+                    false,
+                    "",
+                )
+            }
+            Err(e) => (name, e.to_string(), "", false, ""),
+        }
+    }
+    pub(super) fn install_voice(
+        &mut self,
+        pack: Pack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.speech.service.clone() else {
+            return;
+        };
+        if self.speech.install.is_some() {
+            return;
+        }
+        self.stop_audio();
+        let token = CancellationToken::new();
+        self.speech.install = Some((pack, token.clone(), InstallProgress::default()));
+        let (send, mut recv) = tokio::sync::watch::channel(InstallProgress::default());
+        let task = self
+            .runtime
+            .spawn(async move { service.install(pack, token, send).await });
+        cx.spawn_in(window, async move |weak, cx| {
+            while recv.changed().await.is_ok() {
+                let progress = *recv.borrow_and_update();
+                let _ = cx.update(|_, cx| {
+                    weak.update(cx, |s, cx| {
+                        if let Some((_, _, current)) = &mut s.speech.install {
+                            *current = progress;
+                        }
+                        cx.notify();
+                    })
+                });
+            }
+            let result = task.await;
+            let _ = cx.update(|_, cx| {
+                weak.update(cx, |s, cx| {
+                    let cancelled = s
+                        .speech
+                        .install
+                        .take()
+                        .is_some_and(|(_, token, _)| token.is_cancelled());
+                    match result {
+                        Ok(Ok(())) => s.show_toast(
+                            ToastKind::Success,
+                            match pack {
+                                Pack::Supertonic => "Local voice installed.",
+                                Pack::Rvc => "RVC voice support installed.",
+                            },
+                            cx,
+                        ),
+                        Ok(Err(_)) if cancelled => cx.notify(),
+                        Ok(Err(e)) => s.show_toast(ToastKind::Error, e.to_string(), cx),
+                        Err(e) => s.show_toast(ToastKind::Error, e.to_string(), cx),
+                    }
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    pub(super) fn read_aloud(
+        &mut self,
+        id: i64,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.speech.playing(id) {
+            self.stop_audio();
+            cx.notify();
+            return;
+        }
+        if self.speech.call_active() || self.speech.dictating() {
+            return;
+        }
+        if let Some(voice) = self.assistant_voice_for(true, window, cx) {
+            self.play_text(id, text, voice, window, cx);
+        }
+    }
+    pub(super) fn autoplay_reply(
+        &mut self,
+        id: i64,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.speech.active()
+            && let Some(voice) = self.assistant_voice_for(false, window, cx)
+        {
+            self.play_text(id, text, voice, window, cx);
+        }
+    }
+    fn play_text(
+        &mut self,
+        id: i64,
+        text: String,
+        (service, custom): AssistantVoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_audio();
+        let (serial, cancel) = self.speech.activate(Mode::Read(id));
+        self.run(
+            window,
+            cx,
+            async move {
+                let mut parser = SpeechText::new();
+                let prose = parser
+                    .push(&text)
+                    .into_iter()
+                    .chain(parser.finish())
+                    .collect::<Vec<_>>();
+                if prose.is_empty() {
+                    return Ok(());
+                }
+                let worker = service.worker_with_cancel(custom, &cancel).await?;
+                let mut playback = Playback::start().await?;
+                for sentence in prose {
+                    worker.speak(sentence, &cancel, &mut playback).await?;
+                }
+                playback.drain(&cancel).await
+            },
+            move |s, r: anyhow::Result<()>, _, cx| {
+                if serial == s.speech.serial {
+                    s.speech.live = None;
+                    if let Err(e) = r {
+                        s.show_toast(ToastKind::Error, format!("Couldn’t play speech: {e}"), cx);
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        cx.notify();
+    }
+}
