@@ -33,7 +33,8 @@ class DictationError(Exception):
 def forbid_network(event, _args):
     if event in {"socket.connect", "socket.getaddrinfo", "socket.gethostbyname",
                  "socket.gethostbyaddr", "subprocess.Popen", "os.system"}:
-        raise RuntimeError("Dictation is offline")
+        # Windows platform detection catches OSError and falls back without running `ver`.
+        raise PermissionError("Dictation is offline")
 
 
 def require(condition, message):
