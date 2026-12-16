@@ -6,27 +6,34 @@ impl Kohami {
         let query = self.search.read(cx).value();
         let typed = !query.trim().is_empty();
         let filter = self.filter;
-        let mut results = col().gap_5();
+        let mut results = col().gap_8();
+        let mut empty = true;
         for (pin, heading_text) in [(true, "Pinned"), (false, "Recent")] {
             if (pin && matches!(filter, Filter::Recent | Filter::Memories))
                 || (!pin && matches!(filter, Filter::Pinned | Filter::Memories))
             {
                 continue;
             }
-            let mut group = col().gap_1().child(caption(heading_text, p));
-            let mut count = 0;
+            let glyph = if pin {
+                "icons/pin.svg"
+            } else {
+                "icons/message-square.svg"
+            };
+            let mut cards = col().gap_2();
+            let mut has_cards = false;
             if typed {
                 for h in self.search_hits.iter().filter(|h| {
                     self.pages
                         .iter()
                         .any(|page| page.id == h.page_id && page.pinned == pin)
                 }) {
-                    count += 1;
+                    has_cards = true;
                     let id = h.page_id;
                     let message = h.message_id;
-                    group = group.child(
+                    cards = cards.child(
                         search_row(
                             SharedString::from(format!("hit-{id}-{message:?}")),
+                            glyph,
                             h.title.clone(),
                             if h.snippet.is_empty() {
                                 None
@@ -41,11 +48,12 @@ impl Kohami {
                 }
             } else {
                 for page in self.pages.iter().filter(|page| page.pinned == pin) {
-                    count += 1;
+                    has_cards = true;
                     let id = page.id;
-                    group = group.child(
+                    cards = cards.child(
                         search_row(
                             SharedString::from(format!("search-page-{id}")),
+                            glyph,
                             page.title.clone(),
                             None,
                             "Open",
@@ -55,36 +63,38 @@ impl Kohami {
                     );
                 }
             }
-            if count > 0 {
-                results = results.child(group);
+            if has_cards {
+                empty = false;
+                results = results.child(search_group(heading_text, cards, p));
             }
         }
         if matches!(filter, Filter::All | Filter::Memories) && !self.search_memories.is_empty() {
-            results = results.child(col().gap_1().child(caption("Memories", p)).children(
-                self.search_memories.iter().map(|m| {
+            empty = false;
+            results = results.child(search_group(
+                "Memories",
+                col().gap_2().children(self.search_memories.iter().map(|m| {
                     search_row(
                         SharedString::from(format!("memory-result-{}", m.id)),
+                        "icons/brain.svg",
                         m.text.clone(),
                         None,
                         "Settings",
                         p,
                     )
                     .on_click(cx.listener(|s, _, w, c| s.open_settings(Section::Memory, w, c)))
-                }),
+                })),
+                p,
             ));
         }
-        let empty = if typed {
-            self.search_hits.is_empty() && self.search_memories.is_empty()
-        } else {
-            self.pages.is_empty()
-        };
         col()
             .size_full()
             .child(
                 row()
                     .h(px(56.))
+                    .flex_shrink_0()
                     .justify_between()
                     .px_5()
+                    .bg(p.surface)
                     .border_b_1()
                     .border_color(p.line)
                     .child(
@@ -101,12 +111,14 @@ impl Kohami {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(
-                        centered(680., false)
+                        centered(720., false)
                             .py_8()
-                            .gap_5()
+                            .gap_4()
                             .child(
                                 Input::new(&self.search)
                                     .aria_label("Search conversations and memories")
+                                    .h(px(48.))
+                                    .cleanable(true)
                                     .prefix(Icon::empty().path("icons/search.svg")),
                             )
                             .child(
@@ -119,6 +131,8 @@ impl Kohami {
                                     ]
                                     .map(|(filter, text)| {
                                         label(text, text)
+                                            .h(px(36.))
+                                            .px_4()
                                             .aria_selected(self.filter == filter)
                                             .when(self.filter == filter, |b| b.bg(p.elevated))
                                             .on_click(cx.listener(move |s, _, _, c| {
@@ -133,12 +147,19 @@ impl Kohami {
                                     if typed {
                                         "No local results. Try a different search."
                                     } else {
-                                        "Your local chats and memories will appear here."
+                                        match filter {
+                                            Filter::All => {
+                                                "Your local chats and memories will appear here."
+                                            }
+                                            Filter::Pinned => "No pinned chats.",
+                                            Filter::Recent => "No recent chats.",
+                                            Filter::Memories => "No saved memories.",
+                                        }
                                     },
                                     p,
                                 ))
                             })
-                            .child(results),
+                            .when(!empty, |c| c.child(results.mt_6())),
                     ),
             )
             .into_any_element()
@@ -439,8 +460,13 @@ impl Kohami {
     }
 }
 
+fn search_group(name: &'static str, cards: Div, p: Palette) -> Div {
+    col().gap_3().child(sub(name, p)).child(cards)
+}
+
 fn search_row(
     id: SharedString,
+    glyph: &'static str,
     title: String,
     detail: Option<String>,
     action: &'static str,
@@ -449,23 +475,47 @@ fn search_row(
     Button::new(id)
         .ghost()
         .w_full()
+        .h_auto()
+        .min_h(px(if detail.is_some() { 88. } else { 60. }))
         .bg(p.surface)
-        .px_3()
-        .accessibility_label(title.clone())
+        .border_1()
+        .border_color(p.line)
+        .px_4()
+        .py_3()
+        .accessibility_label(format!("{action}: {title}"))
         .child(
             row()
                 .w_full()
-                .justify_between()
+                .gap_4()
                 .child(
-                    col()
+                    div()
+                        .flex()
                         .flex_1()
                         .min_w_0()
                         .items_start()
-                        .child(clipped(title))
-                        .when_some(detail, |r, s| {
-                            r.child(clipped(s).text_size(px(12.)).text_color(p.muted))
-                        }),
+                        .gap_4()
+                        .child(
+                            div()
+                                .mt_0p5()
+                                .flex_shrink_0()
+                                .child(Icon::empty().path(glyph).small().text_color(p.muted)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .child(clipped(title).font_weight(FontWeight::SEMIBOLD))
+                                .when_some(detail, |r, s| {
+                                    r.child(clipped(s).text_size(px(13.)).text_color(p.muted))
+                                }),
+                        ),
                 )
-                .child(sub(action, p).flex_shrink_0()),
+                .child(
+                    sub(action, p)
+                        .text_color(p.accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_shrink_0(),
+                ),
         )
 }

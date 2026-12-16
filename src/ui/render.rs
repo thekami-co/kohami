@@ -7,7 +7,7 @@ mod updates;
 use super::*;
 use gpui_kit::base::{Disableable as _, FocusTrapElement as _, Selectable as _};
 use gpui_kit::component::{
-    Icon, IconName, Sizable, Theme,
+    Icon, IconName, Sizable, Theme, TitleBar,
     button::{Button, ButtonVariants},
     input::{Input, Textarea},
     popover::Popover,
@@ -147,7 +147,8 @@ impl Render for Kohami {
                 Surface::Settings => self.render_settings(p, compact, window, cx),
             }
         };
-        div()
+        let weak = cx.weak_entity();
+        col()
             .id("kohami")
             .key_context("Kohami")
             .relative()
@@ -183,7 +184,19 @@ impl Render for Kohami {
                     s.back(w, c);
                 }
             }))
-            .child(content)
+            .child(
+                TitleBar::new()
+                    .on_close_window(move |_, window, cx| {
+                        let _ = weak.update(cx, |state, cx| state.request_close(window, cx));
+                    })
+                    .child(
+                        row()
+                            .h_full()
+                            .child(crate::brand::icon(20.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Kohami")),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().overflow_hidden().child(content))
             .children(
                 self.modal
                     .as_ref()
@@ -457,6 +470,11 @@ impl Kohami {
                     ))
                 });
         } else {
+            let mascot_size = if window.viewport_size().height < px(560.) {
+                72.
+            } else {
+                104.
+            };
             main = main.child(
                 col()
                     .flex_1()
@@ -467,7 +485,7 @@ impl Kohami {
                     centered(460., compact)
                         .items_center()
                         .gap_3()
-                        .child(self.mark(p, 56.))
+                        .child(crate::brand::welcome(self.page, p.dark, mascot_size))
                         .child(heading("Start a conversation"))
                         .child(
                             sub(

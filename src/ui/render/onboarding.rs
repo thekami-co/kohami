@@ -1,21 +1,17 @@
 use super::*;
+use crate::brand::{self, Pleat};
 use gpui_kit::{base::Disableable as _, component::live_region::LiveRegion};
+
+const BLINK_DELAY: Duration = Duration::from_millis(1_600);
 
 impl SetupStep {
     const ALL: [Self; 3] = [Self::Ollama, Self::Agent, Self::Voice];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Ollama => "Ollama",
+            Self::Ollama => "Local model",
             Self::Agent => "Your agent",
             Self::Voice => "Voice",
-        }
-    }
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Ollama => "icons/cpu.svg",
-            Self::Agent => "icons/square-pen.svg",
-            Self::Voice => "icons/volume-2.svg",
         }
     }
 
@@ -23,15 +19,15 @@ impl SetupStep {
         match self {
             Self::Ollama => (
                 "Connect to Ollama",
-                "Ollama runs the model that powers your chats, right on this computer.",
+                "Ollama runs the model behind your chats on this computer.",
             ),
             Self::Agent => (
                 "Name your agent",
-                "Choose a name, add a picture, and write optional instructions.",
+                "Choose a name. A picture and instructions are optional.",
             ),
             Self::Voice => (
-                "Give your assistant a voice",
-                "Kohami can read replies aloud offline using your CPU. No GPU required.",
+                "Listen to replies",
+                "Install offline voice to read replies aloud. No GPU needed.",
             ),
         }
     }
@@ -82,10 +78,40 @@ impl Kohami {
             voice_error: None,
             focus: cx.focus_handle(),
             transition: 0,
+            portrait_motion_at: None,
             error: None,
         });
         self.focus_onboarding(window, cx);
+        self.schedule_portrait_motion(SetupStep::Ollama, 0, window, cx);
         self.check_ollama(window, cx);
+    }
+
+    fn schedule_portrait_motion(
+        &self,
+        step: SetupStep,
+        transition: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if step == SetupStep::Voice || self.setup_motion_reduced(cx) {
+            return;
+        }
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(BLINK_DELAY).await;
+            let _ = weak.update(cx, |state, cx| {
+                if let Some(setup) = state.onboarding.as_mut()
+                    && setup.transition == transition
+                {
+                    setup.portrait_motion_at = Some(Instant::now());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn setup_motion_reduced(&self, cx: &App) -> bool {
+        cx.reduce_motion() || self.settings.as_ref().is_some_and(|s| s.reduced_motion)
     }
 
     fn focus_onboarding(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -141,8 +167,11 @@ impl Kohami {
         } else {
             setup.step = step;
             setup.transition += 1;
+            setup.portrait_motion_at = None;
             setup.error = None;
+            let transition = setup.transition;
             self.focus_onboarding(window, cx);
+            self.schedule_portrait_motion(step, transition, window, cx);
         }
         cx.notify();
     }
@@ -207,69 +236,159 @@ impl Kohami {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let wide = window.viewport_size().width >= px(860.);
-        let roomy = wide && window.viewport_size().height >= px(640.);
-        let (title, intro) = setup.step.copy();
+        let viewport = window.viewport_size();
+        let split = viewport.width >= px(900.) && viewport.height >= px(560.);
+        let content_inset = if split {
+            ((viewport.height - px(480.)) * 0.28).min(px(80.))
+        } else {
+            px(12.)
+        };
+        let step = setup.step;
+        let (title, intro) = step.copy();
+        let reduced = self.setup_motion_reduced(cx);
+        let motion_at = if reduced {
+            None
+        } else {
+            setup.portrait_motion_at
+        };
+        let expression = match step {
+            SetupStep::Ollama => match setup.ollama {
+                OllamaCheck::Checking | OllamaCheck::Checked(LocalStatus::Running) => {
+                    Pleat::Curious
+                }
+                _ => Pleat::Puzzled,
+            },
+            SetupStep::Agent => Pleat::Focused,
+            SetupStep::Voice => Pleat::Singing,
+        };
         let heading = col()
+            .min_w_0()
             .gap_2()
             .child(
                 div()
+                    .font_family("Inter")
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(if roomy { 36. } else { 28. }))
-                    .line_height(px(if roomy { 44. } else { 36. }))
+                    .text_size(px(if split { 40. } else { 30. }))
+                    .line_height(px(if split { 48. } else { 36. }))
                     .child(title),
             )
-            .child(sub(intro, p).text_size(px(15.)).line_height(px(22.)));
-        let heading = panel_entrance(heading, ("setup-heading", setup.transition));
-        let controls = match setup.step {
+            .child(
+                sub(intro, p)
+                    .max_w(px(440.))
+                    .text_size(px(15.))
+                    .line_height(px(22.)),
+            );
+        let heading = if reduced {
+            heading.into_any_element()
+        } else {
+            panel_entrance(heading, ("setup-heading", setup.transition)).into_any_element()
+        };
+        let controls = match step {
             SetupStep::Ollama => self.render_ollama_setup(setup, p, cx),
             SetupStep::Agent => self.render_agent_setup(setup, p, cx),
             SetupStep::Voice => self.render_voice_setup(setup, p, cx),
         };
-        let (action, skip) = match setup.step {
-            SetupStep::Ollama if self.models.is_empty() => ("Set up later", true),
-            SetupStep::Ollama | SetupStep::Agent => ("Continue", false),
-            SetupStep::Voice if self.saving_settings => ("Saving setup…", false),
+        let main = col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .max_w(px(560.))
+            .mx_auto()
+            .py(px(if split { 20. } else { 0. }))
+            .child(setup_progress(step, p))
+            .child(
+                col()
+                    .id(("setup-scroll", setup.transition))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_1()
+                    .child(
+                        col()
+                            .flex_shrink_0()
+                            .pt(content_inset)
+                            .pb_3()
+                            .gap(px(if split { 24. } else { 12. }))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(heading)
+                                    .when(!split, |d| {
+                                        d.child(pleat_card(expression, motion_at, false, p))
+                                    }),
+                            )
+                            .child(controls)
+                            .when(step == SetupStep::Voice, |d| {
+                                d.children(setup.error.as_ref().map(|e| {
+                                    LiveRegion::new("setup-error", e.clone()).text_color(p.danger)
+                                }))
+                            }),
+                    ),
+            )
+            .child(self.setup_footer(setup, p, cx));
+        div()
+            .track_focus(&setup.focus)
+            .flex()
+            .size_full()
+            .max_w(px(1180.))
+            .mx_auto()
+            .gap(px(56.))
+            .px(px(if split { 40. } else { 24. }))
+            .py(px(if split { 32. } else { 16. }))
+            .when(split, |d| {
+                d.child(pleat_card(expression, motion_at, true, p))
+            })
+            .child(main)
+            .into_any_element()
+    }
+
+    fn setup_footer(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {
+        let step = setup.step;
+        let action = match step {
+            SetupStep::Ollama if self.models.is_empty() => "Continue without a model",
+            SetupStep::Ollama | SetupStep::Agent => "Continue",
+            SetupStep::Voice if self.saving_settings => "Saving setup…",
             SetupStep::Voice
                 if self.speech.local_voice_ready() || self.speech.voice_installing() =>
             {
-                ("Open chat", false)
+                "Open chat"
             }
-            SetupStep::Voice => ("Skip for now", true),
+            SetupStep::Voice => "Skip to chat",
         };
-        let step = setup.step;
-        let footer = row()
-            .justify_end()
+        let blocked = self.saving_settings || self.agent_image_task.is_some();
+        row()
+            .flex_shrink_0()
+            .justify_between()
             .gap_3()
+            .mx_1()
             .border_t_1()
             .border_color(p.line)
             .pt_3()
-            .when(step != SetupStep::Ollama, |d| {
-                d.child(
-                    setup_button("setup-back", "Back")
-                        .ghost()
-                        .disabled(self.saving_settings || self.agent_image_task.is_some())
-                        .on_click(cx.listener(move |state, _, w, c| {
-                            state.change_setup_step(
-                                if step == SetupStep::Agent {
-                                    SetupStep::Ollama
-                                } else {
-                                    SetupStep::Agent
-                                },
-                                w,
-                                c,
-                            );
-                        })),
-                )
+            .child(match step {
+                SetupStep::Ollama => div().into_any_element(),
+                SetupStep::Agent | SetupStep::Voice => setup_button("setup-back", "Back")
+                    .ghost()
+                    .h(px(40.))
+                    .disabled(blocked)
+                    .on_click(cx.listener(move |state, _, w, c| {
+                        let previous = if step == SetupStep::Agent {
+                            SetupStep::Ollama
+                        } else {
+                            SetupStep::Agent
+                        };
+                        state.change_setup_step(previous, w, c);
+                    }))
+                    .into_any_element(),
             })
             .child(
                 setup_button("setup-next", action)
-                    .when(skip, |b| b.outline())
-                    .when(!skip, |b| b.primary())
-                    .icon(Icon::empty().path("icons/arrow-right.svg"))
+                    .h(px(40.))
+                    .px_4()
+                    .primary()
                     .disabled(
-                        self.saving_settings
-                            || self.agent_image_task.is_some()
+                        blocked
                             || (step == SetupStep::Ollama && setup.ollama == OllamaCheck::Checking),
                     )
                     .on_click(cx.listener(move |state, _, w, c| match step {
@@ -277,175 +396,13 @@ impl Kohami {
                         SetupStep::Agent => state.change_setup_step(SetupStep::Voice, w, c),
                         SetupStep::Voice => state.finish_onboarding(w, c),
                     })),
-            );
-        let index = step as usize + 1;
-        let split = wide && roomy;
-        let rail = col()
-            .w(px(300.))
-            .flex_shrink_0()
-            .bg(p.rail)
-            .border_r_1()
-            .border_color(p.line)
-            .px(px(28.))
-            .py(px(32.))
-            .gap(px(28.))
-            .child(
-                row()
-                    .gap_3()
-                    .child(agent_mark(p, 36., "Kohami", None))
-                    .child(
-                        col()
-                            .gap_1()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Kohami"))
-                            .child(sub("First-run setup", p)),
-                    ),
             )
-            .child(
-                col()
-                    .flex_1()
-                    .justify_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(25.))
-                            .line_height(px(32.))
-                            .child("Ready for your first chat?"),
-                    )
-                    .child(sub(
-                        "Connect a local model, name your assistant, and set up voice if you want.",
-                        p,
-                    )),
-            )
-            .child(col().gap_2().children(SetupStep::ALL.map(|item| {
-                let current = step == item;
-                row()
-                    .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .when(current, |d| d.bg(p.surface).border_1().border_color(p.line))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(32.))
-                            .rounded(px(8.))
-                            .bg(if current {
-                                p.accent.opacity(0.14)
-                            } else {
-                                p.surface
-                            })
-                            .text_color(if current { p.accent } else { p.muted })
-                            .child(Icon::empty().path(item.icon()).size(px(16.))),
-                    )
-                    .child(
-                        div()
-                            .font_weight(if current {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if current { p.ink } else { p.muted })
-                            .child(item.label()),
-                    )
-            })));
-        let main = col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .px(px(if roomy { 64. } else { 24. }))
-            .py(px(if roomy { 40. } else { 16. }))
-            .gap_3()
-            .child(
-                row()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .when(!split, |d| {
-                        d.child(
-                            row()
-                                .gap_2()
-                                .child(agent_mark(p, 28., "Kohami", None))
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child("Kohami")),
-                        )
-                    })
-                    .child(
-                        LiveRegion::new("setup-step", format!("{index} of 3"))
-                            .text_color(p.muted)
-                            .text_size(px(12.)),
-                    ),
-            )
-            .when(!split, |d| {
-                d.child(
-                    row()
-                        .gap_2()
-                        .flex_shrink_0()
-                        .children(SetupStep::ALL.map(|item| {
-                            div()
-                                .flex_1()
-                                .h(px(3.))
-                                .rounded_full()
-                                .bg(if (item as usize) < index {
-                                    p.accent
-                                } else {
-                                    p.line
-                                })
-                        })),
-                )
-            })
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .max_w(px(if wide { 640. } else { 560. }))
-                    .mx_auto()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        col()
-                            .id(("setup-scroll", setup.transition))
-                            .overflow_y_scroll()
-                            .max_h(px(if roomy { 520. } else { 320. }))
-                            .min_h_0()
-                            .px_1()
-                            .gap(px(if roomy { 24. } else { 12. }))
-                            .child(heading)
-                            .child(controls)
-                            .when(step == SetupStep::Voice, |d| {
-                                d.children(setup.error.as_ref().map(|e| {
-                                    LiveRegion::new("setup-error", e.clone()).text_color(p.danger)
-                                }))
-                            }),
-                    )
-                    .child(footer.flex_shrink_0()),
-            );
-        let stage = div()
-            .track_focus(&setup.focus)
-            .flex()
-            .size_full()
-            .bg(p.canvas)
-            .when(split, |d| d.child(rail))
-            .child(main);
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size_full()
-            .child(stage)
-            .into_any_element()
     }
 
     fn render_voice_setup(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {
         use crate::voice::Pack;
 
-        let card = col()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(p.line)
-            .bg(p.surface);
+        let card = card(p);
         let body = col().gap_2();
         if let Some((details, cancel, progress)) = self.voice_install_controls(Pack::Supertonic, cx)
         {
@@ -479,8 +436,9 @@ impl Kohami {
         let (download, disk) = match setup.voice_offer {
             Ok(size) => size,
             Err(error) => {
-                return body
-                    .child(LiveRegion::new("setup-voice-unavailable", error).text_color(p.danger));
+                return card
+                    .p_3()
+                    .child(LiveRegion::new("setup-voice-unavailable", error).text_color(p.muted));
             }
         };
         let action = if setup.voice_error.is_some() {
@@ -489,7 +447,7 @@ impl Kohami {
             "Install"
         };
         let install = setup_button("supertonic-install", action)
-            .primary()
+            .outline()
             .disabled(self.saving_settings)
             .on_click(cx.listener(|s, _, w, c| s.install_voice(Pack::Supertonic, w, c)));
         let size = format!(
@@ -665,7 +623,7 @@ impl Kohami {
             .flex_1()
             .min_w(px(140.))
             .gap_1()
-            .child(sub("Agent name", p))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Agent name"))
             .child(Input::new(&self.agent_name).aria_label("Agent name"))
             .when_some(setup.error.as_ref(), |field, error| {
                 field.child(LiveRegion::new("setup-name-error", error.clone()).text_color(p.danger))
@@ -703,19 +661,27 @@ impl Kohami {
                 )
             });
         col()
-            .gap_3()
+            .gap_4()
             .child(
                 row()
-                    .items_end()
+                    .items_start()
                     .flex_wrap()
                     .gap_3()
                     .child(name_field)
-                    .child(picture),
+                    .child(picture.mt(px(24.))),
             )
             .child(
                 col()
                     .gap_1()
-                    .child(sub("Instructions (optional)", p))
+                    .child(
+                        row()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Instructions"),
+                            )
+                            .child(sub("Optional", p)),
+                    )
                     .child(
                         Textarea::new(&self.instructions)
                             .h(px(76.))
@@ -724,6 +690,126 @@ impl Kohami {
             )
             .child(sub("You can change these later in Settings → Agent.", p))
     }
+}
+
+fn setup_progress(step: SetupStep, p: Palette) -> Div {
+    let index = step as usize + 1;
+    col()
+        .flex_shrink_0()
+        .mx_1()
+        .gap_2()
+        .child(
+            LiveRegion::new(
+                "setup-step",
+                format!("Step {index} of {}", SetupStep::ALL.len()),
+            )
+            .text_size(px(12.))
+            .text_color(p.muted),
+        )
+        .child(row().gap_3().children(SetupStep::ALL.map(|item| {
+            let current = item == step;
+            let done = (item as usize) < step as usize;
+            col()
+                .flex_1()
+                .gap_2()
+                .child(div().h(px(3.)).rounded_full().bg(if current {
+                    p.accent
+                } else if done {
+                    p.accent.opacity(0.45)
+                } else {
+                    p.line
+                }))
+                .child(
+                    row()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .text_color(if current { p.ink } else { p.muted })
+                        .font_weight(if current {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(item.label())
+                        .when(done, |d| {
+                            d.child(Icon::empty().path("icons/check.svg").size(px(12.)))
+                        }),
+                )
+        })))
+}
+
+fn pleat_card(expression: Pleat, motion_at: Option<Instant>, large: bool, p: Palette) -> Div {
+    let (top, bottom, orbit): (Hsla, Hsla, Hsla) = if p.dark {
+        (
+            rgb(0x473361).into(),
+            rgb(0x2d2242).into(),
+            rgb(0xd6baff).into(),
+        )
+    } else {
+        (
+            rgb(0xf6eaff).into(),
+            rgb(0xddd0f4).into(),
+            rgb(0x634a97).into(),
+        )
+    };
+    let frame = col()
+        .relative()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .bg(linear_gradient(
+            155.,
+            linear_color_stop(top, 0.),
+            linear_color_stop(bottom, 1.),
+        ));
+    if !large {
+        return frame
+            .size(px(80.))
+            .rounded(px(16.))
+            .items_center()
+            .justify_center()
+            .child(brand::portrait(expression, 64., motion_at));
+    }
+
+    let ring = |edge: f32, opacity| {
+        div()
+            .absolute()
+            .top(px((320. - edge) / 2.))
+            .left(px((320. - edge) / 2.))
+            .size(px(edge))
+            .rounded_full()
+            .border_1()
+            .border_color(orbit.opacity(opacity))
+    };
+    let dot = |x, y, edge, color: Hsla| {
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .size(px(edge))
+            .rounded_full()
+            .bg(color)
+    };
+    frame.w(px(360.)).rounded(px(24.)).child(
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .size(px(320.))
+                    .items_center()
+                    .justify_center()
+                    .child(ring(310., 0.16))
+                    .child(ring(258., 0.22))
+                    .child(dot(253., 47., 8., rgb(0xfab387).into()))
+                    .child(dot(30., 208., 6., orbit))
+                    .child(dot(274., 243., 5., orbit.opacity(0.58)))
+                    .child(brand::portrait(expression, 218., motion_at)),
+            ),
+    )
 }
 
 fn setup_button(id: impl Into<ElementId>, text: &'static str) -> Button {

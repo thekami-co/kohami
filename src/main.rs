@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod brand;
 mod chat;
 mod completion;
 mod ollama;
@@ -18,7 +19,19 @@ use std::borrow::Cow;
 gpui_kit::assets::icon_assets!(
     ChatIcons,
     [
-        Brain, Download, Image, Phone, Pin, PinOff, Plug, RefreshCw, SquarePen, Trash, Volume2, X
+        Brain,
+        Download,
+        Image,
+        MessageSquare,
+        Phone,
+        Pin,
+        PinOff,
+        Plug,
+        RefreshCw,
+        SquarePen,
+        Trash,
+        Volume2,
+        X
     ]
 );
 
@@ -59,10 +72,11 @@ fn main() -> anyhow::Result<()> {
                     window_min_size: Some(size(px(640.), px(480.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Kohami".into()),
-                        ..Default::default()
+                        ..gpui_kit::component::TitleBar::title_bar_options()
                     }),
+                    window_decorations: Some(WindowDecorations::Client),
                     app_id: Some("app.kohami.Kohami".into()),
-                    ..Default::default()
+                    ..gpui_kit::component::TitleBar::window_options()
                 },
                 cx,
                 move |window, cx| cx.new(|cx| ui::Kohami::new(handle, window, cx)),

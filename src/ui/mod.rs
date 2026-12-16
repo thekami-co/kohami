@@ -129,6 +129,7 @@ struct Onboarding {
     voice_error: Option<&'static str>,
     focus: FocusHandle,
     transition: usize,
+    portrait_motion_at: Option<Instant>,
     error: Option<String>,
 }
 

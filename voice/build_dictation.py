@@ -90,7 +90,8 @@ def smoke(runtime, gpu_sample, models, supertonic_models):
     env = dict(os.environ)
     for var in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "LD_LIBRARY_PATH", "LD_PRELOAD"):
         env.pop(var, None)
-    env["PATH"] = (str(Path(env["SystemRoot"]) / "System32") if WINDOWS else "/usr/bin:/bin")
+    # Python normalizes Windows environment keys to uppercase before this copy.
+    env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32") if WINDOWS else "/usr/bin:/bin"
     # Import all native wheels using only the relocated interpreter before testing IPC.
     run(python, "-I", "-c", "import numpy, onnx, onnxruntime, onnxruntime_ep_webgpu, sentencepiece, soundfile",
         cwd=runtime, env=env, timeout=20)
