@@ -160,78 +160,80 @@ impl Kohami {
             })
     }
 
-    pub(in crate::ui) fn render_voice_support(
+    pub(in crate::ui) fn voice_install_controls(
         &self,
         pack: Pack,
-        onboarding: bool,
-        p: Palette,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<(String, Button, InstallProgress)> {
+        let (active, cancel, progress) = self.speech.install.as_ref()?;
+        if *active != pack {
+            return None;
+        }
+        let details = if cancel.is_cancelled() {
+            "Cancelling…".into()
+        } else {
+            match progress.stage {
+                InstallStage::Checking => "Checking files…".into(),
+                InstallStage::Downloading => format!(
+                    "Downloading · {} / {} MB",
+                    progress.received / 1_000_000,
+                    progress.total.div_ceil(1_000_000)
+                ),
+                InstallStage::Extracting => "Preparing voice files…".into(),
+                InstallStage::Loading => "Checking voice support…".into(),
+                InstallStage::Installed => "Finishing installation…".into(),
+            }
+        };
+        let button = Button::new(if pack == Pack::Supertonic {
+            "cancel-supertonic-install"
+        } else {
+            "cancel-voice-install"
+        })
+        .label("Cancel")
+        .accessibility_label("Cancel voice installation")
+        .disabled(cancel.is_cancelled())
+        .on_click(cx.listener(|s, _, _, cx| {
+            s.speech.cancel_voice_install();
+            cx.notify();
+        }));
+        Some((details, button, *progress))
+    }
+
+    fn render_voice_support(&self, pack: Pack, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let service = self.speech.service.as_ref()?;
         let supertonic = pack == Pack::Supertonic;
-        let (details, button) = if let Some((active, cancel, progress)) = &self.speech.install
-            && *active == pack
-        {
-            let details = if cancel.is_cancelled() {
-                "Cancelling…".into()
+        let (details, button) =
+            if let Some((details, button, _)) = self.voice_install_controls(pack, cx) {
+                (details, button)
             } else {
-                match progress.stage {
-                    InstallStage::Checking => "Checking files…".into(),
-                    InstallStage::Downloading => format!(
-                        "Downloading · {} / {} MB",
-                        progress.received / 1_000_000,
-                        progress.total / 1_000_000
-                    ),
-                    InstallStage::Extracting => "Extracting files…".into(),
-                    InstallStage::Loading => "Checking voice support…".into(),
-                    InstallStage::Installed => "Finishing installation…".into(),
-                }
+                let ready = service.ready(pack);
+                (
+                    if ready {
+                        "Installed on this device."
+                    } else if supertonic {
+                        "Read replies aloud using Supertonic 3 on your CPU."
+                    } else {
+                        "Install the files needed to use an RVC voice on your GPU."
+                    }
+                    .into(),
+                    Button::new(if supertonic {
+                        "supertonic-install"
+                    } else {
+                        "voice-install"
+                    })
+                    .label(match (supertonic, ready) {
+                        (true, true) => "Repair local voice",
+                        (true, false) => "Set up local voice",
+                        (false, true) => "Repair voice support",
+                        (false, false) => "Install voice support",
+                    })
+                    .disabled(self.speech.voice_installing() || self.updates.updating_voice())
+                    .on_click(cx.listener(move |s, _, w, c| {
+                        s.open_modal(Modal::InstallVoice(pack), w, c);
+                    })),
+                )
             };
-            (
-                details,
-                Button::new(if supertonic {
-                    "cancel-supertonic-install"
-                } else {
-                    "cancel-voice-install"
-                })
-                .label("Cancel")
-                .accessibility_label("Cancel voice installation")
-                .disabled(cancel.is_cancelled())
-                .on_click(cx.listener(|s, _, _, cx| {
-                    s.speech.cancel_voice_install();
-                    cx.notify();
-                })),
-            )
-        } else {
-            let ready = service.ready(pack);
-            (
-                if ready {
-                    "Installed on this device."
-                } else if supertonic {
-                    "Read replies aloud using Supertonic 3 on your CPU."
-                } else {
-                    "Install the files needed to use an RVC voice on your GPU."
-                }
-                .into(),
-                Button::new(if supertonic {
-                    "supertonic-install"
-                } else {
-                    "voice-install"
-                })
-                .label(match (supertonic, ready, onboarding) {
-                    (true, true, _) => "Repair local voice",
-                    (true, false, true) => "Set up local voice (recommended)",
-                    (true, false, false) => "Set up local voice",
-                    (false, true, _) => "Repair voice support",
-                    (false, false, _) => "Install voice support",
-                })
-                .disabled(self.speech.voice_installing())
-                .on_click(cx.listener(move |s, _, w, c| {
-                    s.open_modal(Modal::InstallVoice(pack), w, c);
-                })),
-            )
-        };
-        let row = crate::ui::render::setting(
+        Some(crate::ui::render::setting(
             p,
             if supertonic {
                 "Local voice"
@@ -240,15 +242,7 @@ impl Kohami {
             },
             details,
             button.ghost().small(),
-        );
-        Some(if onboarding {
-            row.rounded(px(12.))
-                .border_1()
-                .border_color(p.line)
-                .bg(p.surface)
-        } else {
-            row
-        })
+        ))
     }
 
     pub(in crate::ui) fn render_voice_settings(
@@ -283,6 +277,14 @@ impl Kohami {
                     .text_color(p.muted)
                     .child("Voice & audio"),
             )
+            .when(self.updates.updating_voice(), |body| {
+                body.child(
+                    Button::new("manage-voice-update")
+                        .small()
+                        .label("Updating voice files… View progress")
+                        .on_click(cx.listener(|s, _, w, c| s.section(Section::Updates, w, c))),
+                )
+            })
             .children(self.render_dictation_install(true, p, cx))
             .child(
                 div()
@@ -363,7 +365,11 @@ impl Kohami {
                     .child(crate::ui::render::setting(
                         p,
                         "Speak replies",
-                        "Automatically send completed replies to Microsoft Aria to read aloud. Calls always speak.",
+                        if saved.is_some() {
+                            "Automatically send completed replies to Microsoft Aria to read aloud. Calls always speak."
+                        } else {
+                            "Automatically read completed replies aloud on this device. Calls always speak."
+                        },
                         Button::new("speak-replies")
                             .ghost()
                             .small()
@@ -379,14 +385,14 @@ impl Kohami {
                             })),
                     ))
                     .when_some(
-                        self.render_voice_support(Pack::Supertonic, false, p, cx),
+                        self.render_voice_support(Pack::Supertonic, p, cx),
                         |card, support| card.child(div().h(px(1.)).bg(p.line)).child(support),
                     )
                     .when(
                         saved.is_some()
                             || matches!(self.speech.install, Some((Pack::Rvc, ..))),
                         |card| card.when_some(
-                            self.render_voice_support(Pack::Rvc, false, p, cx),
+                            self.render_voice_support(Pack::Rvc, p, cx),
                             |card, support| card.child(div().h(px(1.)).bg(p.line)).child(support),
                         ),
                     ),

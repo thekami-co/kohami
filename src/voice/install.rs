@@ -1,5 +1,5 @@
 use std::{
-    io::Write,
+    io::Read,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -8,12 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     sync::{Mutex, MutexGuard, watch},
 };
 use tokio_util::sync::CancellationToken;
@@ -24,11 +24,16 @@ use super::{
 };
 
 mod archive;
+mod plan;
+
+use plan::{Installed, Plan, Target};
 
 const ASSETS: &str = include_str!("../../voice/assets.json");
 const DICTATION_ASSETS: &str = include_str!("../../voice/dictation-assets.json");
 const SUPERTONIC_ASSETS: &str = include_str!("../../voice/supertonic-assets.json");
 const DICTATION: &str = "dictation";
+// Bump only when the shared Python worker contract changes, not on desktop updates.
+const SHARED: &str = "speech-runtime-v1";
 const SUPERTONIC: &str = "supertonic";
 const SUPERTONIC_FILES: [&str; 8] = [
     "LICENSE",
@@ -192,18 +197,73 @@ pub struct InstallProgress {
 
 #[derive(Deserialize)]
 struct Manifest {
-    runtime_packs: Vec<Runtime>,
+    runtime_packs: Vec<RvcRuntime>,
+    #[serde(default)]
+    shared_runtimes: Vec<Runtime>,
     assets: Vec<ModelAsset>,
 }
 
 #[derive(Deserialize)]
-struct Runtime {
+struct RvcRuntime {
     pack: Pack,
+    backend: Backend,
+    #[serde(flatten)]
+    runtime: Runtime,
+}
+
+#[derive(Deserialize)]
+struct Runtime {
     os: String,
     arch: String,
-    backend: Backend,
+    fingerprint: String,
     unpacked_bytes: u64,
     parts: Vec<Source>,
+}
+
+fn valid_hash(digest: &str, len: usize) -> bool {
+    digest.len() == len
+        && digest
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+impl Source {
+    fn valid(&self) -> bool {
+        self.bytes > 0 && valid_hash(&self.sha256, 64) && !self.revision.is_empty()
+    }
+}
+
+impl Runtime {
+    fn native(&self) -> bool {
+        self.os == std::env::consts::OS && self.arch == std::env::consts::ARCH
+    }
+
+    fn validate(&self, backend: Option<Backend>, repo: &str, tag: &str) -> Result<()> {
+        ensure!(
+            valid_hash(&self.fingerprint, 64)
+                && self.unpacked_bytes > 0
+                && !self.parts.is_empty()
+                && (backend.is_some() || self.parts.len() == 1),
+            "Invalid voice runtime catalog."
+        );
+        let kind = backend.map_or("shared", Backend::install_key);
+        let stem = format!(
+            "https://github.com/{repo}/releases/download/{tag}/kohami-voice-{kind}-{}-{}.zip",
+            self.os, self.arch
+        );
+        for (index, part) in self.parts.iter().enumerate() {
+            let correct_url = if backend.is_some() {
+                part.url == format!("{stem}.{:03}", index + 1)
+            } else {
+                part.url == stem
+            };
+            ensure!(
+                part.valid() && correct_url,
+                "Unverified voice runtime. Install the official Kohami release."
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -211,6 +271,25 @@ struct ModelAsset {
     path: PathBuf,
     #[serde(flatten)]
     source: Source,
+    #[serde(skip)]
+    reuse: Option<PathBuf>,
+}
+
+impl ModelAsset {
+    fn validate(&self) -> Result<()> {
+        let source = &self.source;
+        ensure!(
+            archive::safe_relative(&self.path)
+                && source.valid()
+                && valid_hash(&source.revision, 40)
+                && source.url.starts_with("https://huggingface.co/")
+                && source
+                    .url
+                    .contains(&format!("/resolve/{}/", source.revision)),
+            "Invalid model source in the embedded voice catalog."
+        );
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -229,7 +308,7 @@ struct CatalogFile {
     sha256: String,
 }
 
-fn model_sources(manifest: &str, name: &str, required: &[&str]) -> Result<Vec<(String, Source)>> {
+fn model_sources(manifest: &str, name: &str, required: &[&str]) -> Result<Vec<ModelAsset>> {
     let catalog: ModelCatalog = serde_json::from_str(manifest)
         .with_context(|| format!("Invalid embedded {name} catalog"))?;
     ensure!(
@@ -250,59 +329,27 @@ fn model_sources(manifest: &str, name: &str, required: &[&str]) -> Result<Vec<(S
                 ),
                 None => format!("{}/{}/{}", catalog.base_url, catalog.revision, file.name),
             };
-            (
-                file.name,
-                Source {
+            ModelAsset {
+                path: file.name.into(),
+                source: Source {
                     url,
                     revision: catalog.revision.clone(),
                     license: catalog.license.clone(),
                     bytes: file.bytes,
                     sha256: file.sha256,
                 },
-            )
+                reuse: None,
+            }
         })
         .collect())
 }
 
-fn dictation_sources() -> Result<Vec<(String, Source)>> {
+fn dictation_sources() -> Result<Vec<ModelAsset>> {
     model_sources(DICTATION_ASSETS, DICTATION, &DICTATION_FILES)
 }
 
-fn supertonic_sources() -> Result<Vec<(String, Source)>> {
+fn supertonic_sources() -> Result<Vec<ModelAsset>> {
     model_sources(SUPERTONIC_ASSETS, SUPERTONIC, &SUPERTONIC_FILES)
-}
-
-fn model_offer(sources: Vec<(String, Source)>) -> InstallOffer {
-    let download_bytes = sources.iter().map(|(_, source)| source.bytes).sum::<u64>();
-    InstallOffer {
-        download_bytes,
-        disk_bytes: download_bytes * 2,
-        sources: sources.into_iter().map(|(_, source)| source).collect(),
-    }
-}
-
-fn manifest(pack: Pack, backend: Backend) -> Result<(Runtime, Vec<ModelAsset>)> {
-    let manifest: Manifest =
-        serde_json::from_str(ASSETS).context("Invalid embedded voice catalog")?;
-    let runtime = manifest
-        .runtime_packs
-        .into_iter()
-        .find(|record| {
-            record.pack == pack
-                && record.backend == backend
-                && record.os == std::env::consts::OS
-                && record.arch == std::env::consts::ARCH
-        })
-        .ok_or_else(|| {
-            anyhow!(
-                "No verified RVC runtime for this GPU is published for this build and platform."
-            )
-        })?;
-    ensure!(
-        !runtime.parts.is_empty() && runtime.parts.iter().all(|part| part.bytes > 0),
-        "Invalid RVC runtime parts in the embedded voice catalog."
-    );
-    Ok((runtime, manifest.assets))
 }
 
 #[derive(Clone)]
@@ -321,20 +368,24 @@ struct Inner {
 impl Voice {
     /// `data_dir` is the same app-private directory as the chat database.
     pub fn new(data_dir: PathBuf) -> Self {
-        Self::open(data_dir, dictation_runtime())
-    }
-
-    fn open(data_dir: PathBuf, dictation_runtime: Result<PathBuf>) -> Self {
         let root = data_dir.join("voice");
-        let rvc = Backend::detect()
-            .and_then(|backend| active(&root, backend))
-            .is_ok();
-        let supertonic = supertonic_runtime()
-            .and_then(|_| active_supertonic(&root))
-            .is_ok();
-        let dictation = dictation_runtime
-            .and_then(|_| active_dictation(&root))
-            .is_ok();
+        let installed = Installed::load(&root).ok();
+        let shared = installed
+            .as_ref()
+            .is_some_and(|i| shared_runtime(&root, i).is_ok());
+        let rvc = installed.as_ref().is_some_and(|i| {
+            Backend::detect()
+                .and_then(|backend| active_rvc(&root, i, backend, None))
+                .is_ok()
+        });
+        let ready = |key| {
+            shared
+                && installed
+                    .as_ref()
+                    .is_some_and(|i| i.models(&root, key).is_ok())
+        };
+        let supertonic = ready(SUPERTONIC);
+        let dictation = ready(DICTATION);
         Self(Arc::new(Inner {
             root,
             rvc: AtomicBool::new(rvc),
@@ -353,24 +404,13 @@ impl Voice {
         }
     }
 
-    pub fn offer(pack: Pack) -> Result<InstallOffer> {
-        if pack == Pack::Supertonic {
-            supertonic_runtime()?;
-            return Ok(model_offer(supertonic_sources()?));
-        }
-
-        let (runtime, models) = manifest(pack, Backend::detect()?)?;
-        let archives = runtime.parts.iter().map(|part| part.bytes).sum::<u64>();
-        let assets = models.iter().map(|m| m.source.bytes).sum::<u64>();
-        Ok(InstallOffer {
-            download_bytes: archives + assets,
-            disk_bytes: archives + runtime.unpacked_bytes + assets * 2,
-            sources: runtime
-                .parts
-                .into_iter()
-                .chain(models.into_iter().map(|m| m.source))
-                .collect(),
-        })
+    pub fn offer(&self, pack: Pack) -> Result<InstallOffer> {
+        Ok(Plan::prepare(
+            &self.0.root,
+            Target::Speech(pack),
+            &CancellationToken::new(),
+        )?
+        .offer())
     }
 
     pub fn dictation_ready(&self) -> bool {
@@ -378,8 +418,22 @@ impl Voice {
     }
 
     pub fn dictation_offer(&self) -> Result<InstallOffer> {
-        dictation_runtime()?;
-        Ok(model_offer(dictation_sources()?))
+        Ok(Plan::prepare(&self.0.root, Target::Dictation, &CancellationToken::new())?.offer())
+    }
+
+    /// Compare only installed packs to this desktop's embedded, trusted catalog.
+    /// Legacy installations may require local hashing; no network access.
+    pub fn update_offer(&self) -> Result<Option<u64>> {
+        let bytes = Plan::prepare(&self.0.root, Target::Update, &CancellationToken::new())?.bytes();
+        Ok((bytes > 0).then_some(bytes))
+    }
+
+    pub async fn update(
+        &self,
+        cancel: CancellationToken,
+        progress: watch::Sender<InstallProgress>,
+    ) -> Result<()> {
+        self.run_install(Target::Update, cancel, progress).await
     }
 
     pub async fn install_dictation(
@@ -387,30 +441,7 @@ impl Voice {
         cancel: CancellationToken,
         progress: watch::Sender<InstallProgress>,
     ) -> Result<()> {
-        let _guard = self.lock_install(&cancel).await?;
-        let runtime = dictation_runtime()?;
-        let download = ModelDownload::new(dictation_sources()?, &cancel, &progress);
-        // Exercise a GPU kernel before connecting to the download source.
-        let probe = Worker::launch_dictation(&runtime, None, &cancel).await?;
-        probe.shutdown().await;
-        check_cancel(&cancel)?;
-        let root = &self.0.root;
-        let (stage, models) = download.stage(root, DICTATION).await?;
-        let mut cached = self.0.dictation_worker.lock().await;
-        check_cancel(&cancel)?;
-        if let Some(previous) = cached.take() {
-            previous.shutdown().await;
-        }
-        let worker = Worker::launch_dictation(&runtime, Some(&models), &cancel).await?;
-        if let Err(error) = check_cancel(&cancel) {
-            worker.shutdown().await;
-            return Err(error);
-        }
-        publish(stage, root, DICTATION).await?;
-        *cached = Some(worker);
-        self.0.dictation.store(true, Ordering::Release);
-        download.report(InstallStage::Installed, download.total);
-        Ok(())
+        self.run_install(Target::Dictation, cancel, progress).await
     }
 
     pub async fn dictation_worker(&self, cancel: &CancellationToken) -> Result<Worker> {
@@ -424,30 +455,16 @@ impl Voice {
         }
         let root = self.0.root.clone();
         let (runtime, models) = tokio::task::spawn_blocking(move || -> Result<_> {
-            Ok((dictation_runtime()?, active_dictation(&root)?))
+            let installed = Installed::load(&root)?;
+            Ok((
+                shared_runtime(&root, &installed)?,
+                installed.models(&root, DICTATION)?,
+            ))
         })
         .await??;
         let worker = Worker::launch_dictation(&runtime, Some(&models), cancel).await?;
         *cached = Some(worker.clone());
         Ok(worker)
-    }
-
-    async fn install_supertonic(
-        &self,
-        cancel: &CancellationToken,
-        progress: &watch::Sender<InstallProgress>,
-    ) -> Result<()> {
-        let runtime = supertonic_runtime()?;
-        let download = ModelDownload::new(supertonic_sources()?, cancel, progress);
-        let root = &self.0.root;
-        let (stage, models) = download.stage(root, SUPERTONIC).await?;
-        let config = WorkerConfig::Supertonic { runtime, models };
-        Worker::launch(&config, cancel).await?.shutdown().await;
-        check_cancel(cancel)?;
-        publish(stage, root, SUPERTONIC).await?;
-        self.0.supertonic.store(true, Ordering::Release);
-        download.report(InstallStage::Installed, download.total);
-        Ok(())
     }
 
     /// Install or repair the selected pack. Only an explicit UI action should call this.
@@ -457,82 +474,150 @@ impl Voice {
         cancel: CancellationToken,
         progress: watch::Sender<InstallProgress>,
     ) -> Result<()> {
+        self.run_install(Target::Speech(pack), cancel, progress)
+            .await
+    }
+
+    async fn run_install(
+        &self,
+        target: Target,
+        cancel: CancellationToken,
+        progress: watch::Sender<InstallProgress>,
+    ) -> Result<()> {
         let _guard = self.lock_install(&cancel).await?;
-        if pack == Pack::Supertonic {
-            return self.install_supertonic(&cancel, &progress).await;
-        }
-        let backend = Backend::detect()?;
-        let (runtime, models) = manifest(pack, backend)?;
-        let total = runtime.parts.iter().map(|part| part.bytes).sum::<u64>()
-            + models.iter().map(|a| a.source.bytes).sum::<u64>();
-        progress.send_replace(InstallProgress {
-            stage: InstallStage::Checking,
-            received: 0,
-            total,
-        });
         let root = &self.0.root;
-        let (cache, stage) = prepare_stage(root, backend.install_key()).await?;
+        let mut plan = {
+            let root = root.clone();
+            let stopped = cancel.clone();
+            tokio::task::spawn_blocking(move || Plan::prepare(&root, target, &stopped)).await??
+        };
+        let total = plan.bytes();
+        if total == 0 {
+            return Ok(());
+        }
+        let cache = root.join("downloads");
+        let versions = root.join("versions");
         let download = Download {
-            client: &download_client()?,
             cache: &cache,
             cancel: &cancel,
             progress: &progress,
             total,
         };
-        let mut parts = Vec::with_capacity(runtime.parts.len());
+        download.report(InstallStage::Checking, 0);
+        fs::create_dir_all(&cache).await?;
+        fs::create_dir_all(&versions).await?;
+        let versions = fs::canonicalize(versions).await?;
+        let mut stages = Vec::new();
         let mut received = 0;
-        for part in runtime.parts {
-            parts.push(download.fetch(&part, received).await?);
-            received += part.bytes;
+        if !plan.runtimes.is_empty() {
+            let client = download_client(crate::updates::github_redirects())?;
+            for (key, runtime) in plan.runtimes {
+                let mut parts = Vec::with_capacity(runtime.parts.len());
+                for part in runtime.parts {
+                    parts.push(download.fetch(&client, &part, received).await?);
+                    received += part.bytes;
+                }
+                download.report(InstallStage::Extracting, received);
+                let stage = tempfile::Builder::new().prefix(key).tempdir_in(&versions)?;
+                let dest = stage.path().join("runtime");
+                let stopped = cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    archive::extract(parts, &dest, runtime.unpacked_bytes, &stopped)
+                })
+                .await??;
+                plan.installed
+                    .set_runtime(key, stage.path(), runtime.fingerprint)?;
+                stages.push(stage);
+            }
         }
-        let assets = stage.path().join("models");
-        for asset in models {
-            ensure!(
-                archive::safe_relative(&asset.path),
-                "Invalid model path in the embedded voice catalog"
-            );
-            download
-                .materialize(&asset.source, &assets.join(asset.path), received)
-                .await?;
-            received += asset.source.bytes;
+        // Probe the GPU before requesting the much larger dictation model.
+        if target == Target::Dictation {
+            let runtime = shared_runtime(root, &plan.installed)?;
+            Worker::launch_dictation(&runtime, None, &cancel)
+                .await?
+                .shutdown()
+                .await;
         }
-        progress.send_replace(InstallProgress {
-            stage: InstallStage::Extracting,
-            received,
-            total,
-        });
-        let runtime_path = stage.path().join("runtime");
-        let stopped = cancel.clone();
-        let runtime_path = tokio::task::spawn_blocking(move || -> Result<_> {
-            archive::extract(parts, &runtime_path, runtime.unpacked_bytes, &stopped)?;
-            Ok(runtime_path)
-        })
-        .await??;
-        progress.send_replace(InstallProgress {
-            stage: InstallStage::Loading,
-            received,
-            total,
-        });
-        let config = WorkerConfig::Rvc {
-            runtime: runtime_path,
-            assets,
-            backend: backend.name(),
-            custom: None,
+        if !plan.models.is_empty() {
+            let client = download_client(reqwest::redirect::Policy::limited(10))?;
+            for (key, files) in plan.models {
+                let stage = tempfile::Builder::new().prefix(key).tempdir_in(&versions)?;
+                let models = stage.path().join("models");
+                for asset in &files {
+                    check_cancel(&cancel)?;
+                    let source = &asset.source;
+                    let cached;
+                    let local = if let Some(path) = &asset.reuse {
+                        path
+                    } else {
+                        cached = download.fetch(&client, source, received).await?;
+                        received += source.bytes;
+                        &cached
+                    };
+                    link_model(local, &models.join(&asset.path)).await?;
+                }
+                plan.installed.set_models(key, stage.path(), files)?;
+                stages.push(stage);
+            }
+        }
+        download.report(InstallStage::Loading, received);
+        let (mut speech, mut dictation) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Voice installation cancelled."),
+            guards = async {
+                (self.0.worker.lock().await, self.0.dictation_worker.lock().await)
+            } => guards,
         };
-        let mut cached = self.0.worker.lock().await;
-        check_cancel(&cancel)?;
-        if let Some((_, previous)) = cached.take() {
-            previous.shutdown().await;
+        if (plan.supertonic || plan.rvc.is_some())
+            && let Some((_, worker)) = speech.take()
+        {
+            worker.shutdown().await;
         }
-        Worker::launch(&config, &cancel).await?.shutdown().await;
-        check_cancel(&cancel)?;
-        publish(stage, root, backend.install_key()).await?;
-        self.0.rvc.store(true, Ordering::Release);
-        progress.send_replace(InstallProgress {
-            stage: InstallStage::Installed,
-            received,
-            total,
-        });
+        if plan.dictation
+            && let Some(worker) = dictation.take()
+        {
+            worker.shutdown().await;
+        }
+        if plan.supertonic {
+            let config = WorkerConfig::Supertonic {
+                runtime: shared_runtime(root, &plan.installed)?,
+                models: plan.installed.models(root, SUPERTONIC)?,
+            };
+            Worker::launch(&config, &cancel).await?.shutdown().await;
+        }
+        if let Some(backend) = plan.rvc {
+            let config = active_rvc(root, &plan.installed, backend, None)?;
+            Worker::launch(&config, &cancel).await?.shutdown().await;
+        }
+        let worker = if plan.dictation {
+            let runtime = shared_runtime(root, &plan.installed)?;
+            let models = plan.installed.models(root, DICTATION)?;
+            Some(Worker::launch_dictation(&runtime, Some(&models), &cancel).await?)
+        } else {
+            None
+        };
+        let root = root.clone();
+        let stopped = cancel.clone();
+        let result =
+            tokio::task::spawn_blocking(move || plan.installed.publish(&root, stages, &stopped))
+                .await?;
+        if let Err(error) = result {
+            if let Some(worker) = worker {
+                worker.shutdown().await;
+            }
+            return Err(error);
+        }
+        if let Some(worker) = worker {
+            *dictation = Some(worker);
+            self.0.dictation.store(true, Ordering::Release);
+        }
+        if plan.supertonic {
+            self.0.supertonic.store(true, Ordering::Release);
+        }
+        if plan.rvc.is_some() {
+            self.0.rvc.store(true, Ordering::Release);
+        }
+        download.report(InstallStage::Installed, received);
         Ok(())
     }
 
@@ -556,19 +641,13 @@ impl Voice {
         };
         let root = self.0.root.clone();
         let config = tokio::task::spawn_blocking(move || -> Result<_> {
+            let installed = Installed::load(&root)?;
             if custom.is_some() {
-                let backend = Backend::detect()?;
-                let rvc = active(&root, backend)?;
-                Ok(WorkerConfig::Rvc {
-                    runtime: rvc.join("runtime"),
-                    assets: rvc.join("models"),
-                    backend: backend.name(),
-                    custom,
-                })
+                active_rvc(&root, &installed, Backend::detect()?, custom)
             } else {
                 Ok(WorkerConfig::Supertonic {
-                    runtime: supertonic_runtime()?,
-                    models: active_supertonic(&root)?,
+                    runtime: shared_runtime(&root, &installed)?,
+                    models: installed.models(&root, SUPERTONIC)?,
                 })
             }
         })
@@ -588,203 +667,68 @@ impl Voice {
     }
 }
 
-fn bundled_voice_runtime() -> Result<PathBuf> {
-    let executable = std::env::current_exe().context("Could not locate the Kohami app")?;
-    Ok(executable.with_file_name("dictation-runtime"))
+fn shared_runtime(root: &Path, installed: &Installed) -> Result<PathBuf> {
+    let runtime = installed.runtime(root, SHARED)?;
+    validate_runtime(&runtime)?;
+    Ok(runtime)
 }
 
-fn supertonic_runtime() -> Result<PathBuf> {
-    let runtime = bundled_voice_runtime()?;
+fn validate_runtime(runtime: &Path) -> Result<()> {
     let site_packages = if cfg!(windows) {
         "python/Lib/site-packages"
     } else {
         "python/lib/python3.11/site-packages"
     };
     ensure!(
-        interpreter(&runtime, "python/bin/python3.11").is_file()
+        interpreter(runtime, "python/bin/python3.11").is_file()
+            && runtime.join("dictation.py").is_file()
             && runtime
                 .join(site_packages)
                 .join("supertonic/__init__.py")
                 .is_file(),
-        "Supertonic requires the bundled CPU voice runtime. Use a Kohami desktop build that includes it."
+        "Some voice files are missing. Reinstall voice in Settings."
     );
-    Ok(runtime)
+    Ok(())
 }
 
-fn active_supertonic(root: &Path) -> Result<PathBuf> {
-    let models = installed_version(root, SUPERTONIC, "Install Supertonic in Voice settings.")?
-        .join("models");
-    ensure!(
-        complete_models(&models, &supertonic_sources()?),
-        "Some Supertonic model files are missing or incomplete. Reinstall Supertonic in Voice settings."
-    );
-    Ok(models)
-}
-
-fn dictation_runtime() -> Result<PathBuf> {
-    validate_dictation_runtime(bundled_voice_runtime()?)
-}
-
-fn validate_dictation_runtime(runtime: PathBuf) -> Result<PathBuf> {
-    ensure!(
-        interpreter(&runtime, "python/bin/python3.11").is_file()
-            && runtime.join("dictation.py").is_file(),
-        "Dictation requires the bundled GPU runtime. Use a Kohami desktop build that includes it."
-    );
-    Ok(runtime)
-}
-
-fn active_dictation(root: &Path) -> Result<PathBuf> {
-    let dir = installed_version(
-        root,
-        DICTATION,
-        "Install offline dictation in Voice settings.",
-    )?;
-    let models = dir.join("models");
-    ensure!(
-        complete_models(&models, &dictation_sources()?),
-        "Some dictation model files are missing or incomplete. Reinstall dictation in Voice settings."
-    );
-    Ok(models)
-}
-
-fn complete_models(models: &Path, sources: &[(String, Source)]) -> bool {
-    sources.iter().all(|(name, source)| {
-        models
-            .join(name)
-            .metadata()
-            .is_ok_and(|file| file.is_file() && file.len() == source.bytes)
-    })
-}
-
-struct ModelDownload<'a> {
-    sources: Vec<(String, Source)>,
-    cancel: &'a CancellationToken,
-    progress: &'a watch::Sender<InstallProgress>,
-    total: u64,
-}
-
-impl<'a> ModelDownload<'a> {
-    fn new(
-        sources: Vec<(String, Source)>,
-        cancel: &'a CancellationToken,
-        progress: &'a watch::Sender<InstallProgress>,
-    ) -> Self {
-        let total = sources.iter().map(|(_, source)| source.bytes).sum();
-        let download = Self {
-            sources,
-            cancel,
-            progress,
-            total,
-        };
-        download.report(InstallStage::Checking, 0);
-        download
-    }
-
-    async fn stage(&self, root: &Path, key: &str) -> Result<(tempfile::TempDir, PathBuf)> {
-        let (cache, stage) = prepare_stage(root, &format!("{key}-")).await?;
-        let models = stage.path().join("models");
-        let download = Download {
-            client: &download_client()?,
-            cache: &cache,
-            cancel: self.cancel,
-            progress: self.progress,
-            total: self.total,
-        };
-        let mut received = 0;
-        for (name, source) in &self.sources {
-            download
-                .materialize(source, &models.join(name), received)
-                .await?;
-            received += source.bytes;
-        }
-        self.report(InstallStage::Loading, received);
-        Ok((stage, models))
-    }
-
-    fn report(&self, stage: InstallStage, received: u64) {
-        self.progress.send_replace(InstallProgress {
-            stage,
-            received,
-            total: self.total,
-        });
-    }
-}
-
-async fn prepare_stage(root: &Path, prefix: &str) -> Result<(PathBuf, tempfile::TempDir)> {
-    let cache = root.join("downloads");
-    let versions = root.join("versions");
-    fs::create_dir_all(&cache)
-        .await
-        .context("Could not create the voice download directory")?;
-    fs::create_dir_all(&versions)
-        .await
-        .context("Could not create the voice installation directory")?;
-    let versions = fs::canonicalize(versions).await?;
-    let stage = tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir_in(versions)?;
-    Ok((cache, stage))
-}
-
-async fn publish(stage: tempfile::TempDir, root: &Path, key: &'static str) -> Result<()> {
-    let root = root.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let version = stage
-            .path()
-            .file_name()
-            .context("Voice stage has no directory name")?;
-        let mut pointer = tempfile::NamedTempFile::new_in(&root)?;
-        writeln!(pointer, "{}", version.to_string_lossy())?;
-        pointer.as_file().sync_all()?;
-        pointer
-            .persist(root.join(key))
-            .context("Could not activate this voice installation")?;
-        let _ = stage.keep();
-        Ok(())
-    })
-    .await?
-}
-
-fn installed_version(root: &Path, key: &str, missing: &'static str) -> Result<PathBuf> {
-    let version = std::fs::read_to_string(root.join(key)).context(missing)?;
-    let version = Path::new(version.trim());
-    ensure!(
-        matches!(version.components().next(), Some(Component::Normal(_)))
-            && version.components().count() == 1,
-        "Voice installation entry is invalid. Repair voice."
-    );
-    let dir = root.join("versions").join(version);
-    std::fs::canonicalize(dir).context("Could not find the voice installation directory")
-}
-
-fn active(root: &Path, backend: Backend) -> Result<PathBuf> {
-    let dir = installed_version(
-        root,
-        backend.install_key(),
-        "Install RVC before using speech.",
-    )?;
-    let runtime = dir.join("runtime");
+fn active_rvc(
+    root: &Path,
+    installed: &Installed,
+    backend: Backend,
+    custom: Option<(CustomVoice, RvcTuning)>,
+) -> Result<WorkerConfig> {
+    let runtime = installed.runtime(root, backend.install_key())?;
     ensure!(
         interpreter(&runtime, "python/bin/python3.12").is_file()
-            && runtime.join("worker.py").is_file()
-            && dir.join("models").is_dir(),
+            && runtime.join("worker.py").is_file(),
         "Voice runtime files are missing. Repair voice."
     );
-    Ok(dir)
+    Ok(WorkerConfig::Rvc {
+        runtime,
+        assets: installed.models(root, backend.install_key())?,
+        backend: backend.name(),
+        custom,
+    })
 }
 
-fn download_client() -> Result<reqwest::Client> {
+async fn link_model(source: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest.parent().context("Model path must have a parent")?).await?;
+    if fs::hard_link(source, dest).await.is_err() {
+        fs::copy(source, dest).await?;
+    }
+    Ok(())
+}
+
+fn download_client(redirects: reqwest::redirect::Policy) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .https_only(true)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(redirects)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .build()?)
 }
 
 struct Download<'a> {
-    client: &'a reqwest::Client,
     cache: &'a Path,
     cancel: &'a CancellationToken,
     progress: &'a watch::Sender<InstallProgress>,
@@ -792,32 +736,22 @@ struct Download<'a> {
 }
 
 impl Download<'_> {
-    async fn materialize(&self, source: &Source, dest: &Path, base: u64) -> Result<()> {
-        let cached = self.fetch(source, base).await?;
-        fs::create_dir_all(dest.parent().context("Model path must have a parent")?).await?;
-        if fs::hard_link(&cached, dest).await.is_err() {
-            fs::copy(&cached, dest).await?;
-        }
-        Ok(())
-    }
-
-    async fn fetch(&self, source: &Source, base: u64) -> Result<PathBuf> {
-        ensure!(
-            source.sha256.len() == 64
-                && source.sha256.bytes().all(|c| c.is_ascii_hexdigit())
-                && source.bytes > 0
-                && !source.revision.is_empty(),
-            "Invalid source record in the embedded voice catalog"
-        );
+    async fn fetch(&self, client: &reqwest::Client, source: &Source, base: u64) -> Result<PathBuf> {
         let target = self.cache.join(&source.sha256);
-        if verified(&target, source, self.cancel).await? {
-            self.report(base + source.bytes);
-            return Ok(target);
+        if fs::try_exists(&target).await? {
+            let path = target.clone();
+            let hash = source.sha256.clone();
+            let size = source.bytes;
+            let cancel = self.cancel.clone();
+            if tokio::task::spawn_blocking(move || verified(&path, size, &hash, &cancel)).await?? {
+                self.report(InstallStage::Downloading, base + source.bytes);
+                return Ok(target);
+            }
         }
         let mut response = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => bail!("Voice installation cancelled."),
-            response = self.client.get(&source.url).send() => response.context("Could not reach the pinned voice download source")?.error_for_status()?,
+            response = client.get(&source.url).send() => response.context("Could not reach the pinned voice download source")?.error_for_status()?,
         };
         if let Some(length) = response.content_length() {
             ensure!(
@@ -830,7 +764,7 @@ impl Download<'_> {
         let mut hasher = Sha256::new();
         let mut size = 0;
         let mut last_report = Instant::now();
-        self.report(base);
+        self.report(InstallStage::Downloading, base);
         while let Some(chunk) = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => bail!("Voice installation cancelled."),
@@ -844,7 +778,7 @@ impl Download<'_> {
             hasher.update(&chunk);
             writer.write_all(&chunk).await?;
             if last_report.elapsed() >= Duration::from_millis(50) {
-                self.report(base + size);
+                self.report(InstallStage::Downloading, base + size);
                 last_report = Instant::now();
             }
         }
@@ -856,39 +790,39 @@ impl Download<'_> {
         drop(writer);
         file.persist(&target)
             .context("Could not save the verified voice download")?;
-        self.report(base + size);
+        self.report(InstallStage::Downloading, base + size);
         Ok(target)
     }
 
-    fn report(&self, received: u64) {
+    fn report(&self, stage: InstallStage, received: u64) {
         self.progress.send_replace(InstallProgress {
-            stage: InstallStage::Downloading,
+            stage,
             received,
             total: self.total,
         });
     }
 }
 
-async fn verified(path: &Path, source: &Source, cancel: &CancellationToken) -> Result<bool> {
-    let mut file = match fs::File::open(path).await {
+fn verified(path: &Path, bytes: u64, sha256: &str, cancel: &CancellationToken) -> Result<bool> {
+    let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if file.metadata().await?.len() != source.bytes {
+    if file.metadata()?.len() != bytes {
         return Ok(false);
     }
     let mut hasher = Sha256::new();
     let mut buf = vec![0; 128 * 1024];
     loop {
         check_cancel(cancel)?;
-        let read = file.read(&mut buf).await?;
+        let read = file.read(&mut buf)?;
         if read == 0 {
             break;
         }
         hasher.update(&buf[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()) == source.sha256)
+    Ok(format!("{:x}", hasher.finalize()) == sha256)
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<()> {
@@ -899,6 +833,51 @@ fn check_cancel(cancel: &CancellationToken) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn updates_never_install_an_unselected_pack() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let voice = Voice::new(profile.path().to_owned());
+        assert_eq!(voice.update_offer()?, None);
+        let (progress, _) = watch::channel(InstallProgress::default());
+        voice.update(CancellationToken::new(), progress).await?;
+        assert!(!profile.path().join("voice").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn github_runtime_sources_are_bound_to_release_and_part_number() -> Result<()> {
+        let url = "https://github.com/team/app/releases/download/v1.2.3/kohami-voice-rvc-amd-linux-x86_64.zip.001";
+        let mut runtime = Runtime {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            fingerprint: "a".repeat(64),
+            unpacked_bytes: 2048,
+            parts: vec![Source {
+                url: url.into(),
+                revision: "f".repeat(40),
+                bytes: 1024,
+                sha256: "b".repeat(64),
+                license: "test".into(),
+            }],
+        };
+        let validate = |r: &Runtime| r.validate(Some(Backend::Amd), "team/app", "v1.2.3");
+        validate(&runtime)?;
+        for wrong in [
+            url.replace("github.com", "github.com.example.org"),
+            url.replace("team/app", "other/app"),
+            url.replace("v1.2.3", "v1.2.4"),
+            url.replace(".001", ".002"),
+            url.replace("amd", "nvidia"),
+        ] {
+            runtime.parts[0].url = wrong;
+            assert!(validate(&runtime).is_err());
+        }
+        runtime.parts[0].url = url.into();
+        runtime.parts[0].sha256.clear();
+        assert!(validate(&runtime).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cancelled_dictation_install_leaves_the_profile_unmodified() -> Result<()> {
@@ -941,7 +920,9 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap())?;
             std::fs::File::create(path)?;
         }
-        let error = active_supertonic(profile.path()).unwrap_err();
+        let error = Installed::default()
+            .models(profile.path(), SUPERTONIC)
+            .unwrap_err();
         assert!(error.to_string().contains("missing or incomplete"));
         Ok(())
     }
@@ -954,23 +935,34 @@ mod tests {
         std::fs::create_dir_all(&models)?;
         std::fs::write(root.join(DICTATION), "dictation-test\n")?;
         // Put every file at the catalog length without writing model weights.
-        for (name, source) in dictation_sources()? {
-            let file = std::fs::File::create(models.join(&name))?;
-            file.set_len(source.bytes)?;
+        for asset in dictation_sources()? {
+            let file = std::fs::File::create(models.join(&asset.path))?;
+            file.set_len(asset.source.bytes)?;
         }
-        let runtime = profile.path().join("runtime");
-        let reopen = || {
-            Voice::open(
-                profile.path().to_owned(),
-                validate_dictation_runtime(runtime.clone()),
-            )
-        };
+        let runtime = root.join("versions/shared-test/runtime");
+        std::fs::write(root.join(SHARED), "shared-test\n")?;
+        let reopen = || Voice::new(profile.path().to_owned());
         assert!(!reopen().dictation_ready());
 
         let python = interpreter(&runtime, "python/bin/python3.11");
         std::fs::create_dir_all(python.parent().unwrap())?;
         std::fs::File::create(python)?;
         std::fs::File::create(runtime.join("dictation.py"))?;
+        assert!(!reopen().dictation_ready());
+        let package = runtime.join(if cfg!(windows) {
+            "python/Lib/site-packages/supertonic"
+        } else {
+            "python/lib/python3.11/site-packages/supertonic"
+        });
+        std::fs::create_dir_all(&package)?;
+        std::fs::File::create(package.join("__init__.py"))?;
+        assert_eq!(
+            reopen().offer(Pack::Supertonic)?.download_bytes,
+            supertonic_sources()?
+                .iter()
+                .map(|file| file.source.bytes)
+                .sum::<u64>()
+        );
         assert!(reopen().dictation_ready());
 
         let truncated = models.join("decoder_joint.onnx.data");

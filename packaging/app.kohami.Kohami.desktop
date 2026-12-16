@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Kohami
+Exec=kohami
+Icon=kohami
+Terminal=false
+Categories=Network;Chat;

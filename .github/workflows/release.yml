@@ -1,31 +1,148 @@
-name: Desktop release
+name: Release Kohami
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: New tag for the desktop release
+        description: New release version (e.g. v1.0.0)
         type: string
         required: true
+
+concurrency: kohami-release-${{ inputs.release_tag }}
 
 permissions:
   contents: read
 
+env:
+  GH_REPO: ${{ github.repository }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+
 jobs:
-  build:
+  draft:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Prepare the download page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          number='(0|[1-9][0-9]{0,17})'
+          identifier="($number|[a-zA-Z0-9-]*[a-zA-Z-][a-zA-Z0-9-]*)"
+          version="^v?$number\\.$number\\.$number(-$identifier(\\.$identifier)*)?$"
+          if ! [[ $RELEASE_TAG =~ $version ]]; then
+            echo '::error::Enter a version such as v1.0.0.'
+            exit 1
+          fi
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<< "$tags"; then
+            echo '::error::That tag already exists. Choose a new version.'
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo '::error::A draft already exists. Rerun the failed jobs or delete the draft before starting over.'
+            exit 1
+          fi
+          downloads="https://github.com/$GH_REPO/releases/download/$RELEASE_TAG"
+          channel=()
+          if [[ $RELEASE_TAG == *-* ]]; then channel+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --draft "${channel[@]}" \
+            --title "Kohami $RELEASE_TAG" --notes-file - <<EOF
+          ## Download Kohami
+
+          - **[Windows installer (x64)]($downloads/Kohami-Setup.exe)** — Open the installer, then launch Kohami from Start.
+          - **[Linux AppImage (x86-64)]($downloads/Kohami.AppImage)** — In the file's properties, allow it to run as a program, then open it.
+
+          Voice is optional. Choose Install during setup or add it later in Settings. Kohami downloads the files it needs; you don't need to open any of the other assets.
+          EOF
+
+  runtime:
+    needs: draft
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022]
+        backend: [shared, nvidia, amd]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux' && matrix.backend != 'shared'
+        name: Free space for large GPU wheels
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.13.7'
+          enable-cache: false
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - if: matrix.backend == 'shared'
+        name: Build and smoke-test local voice and dictation
+        shell: bash
+        run: uv run --no-project --python 3.11.18 --managed-python python voice/build_dictation.py --revision "$GITHUB_SHA"
+      - if: matrix.backend != 'shared'
+        name: Build and smoke-test custom voice support
+        shell: bash
+        run: uv run --no-project --python 3.12.14 --managed-python python voice/build_pack.py pack '${{ matrix.backend }}' --revision "$GITHUB_SHA"
+      # Keep multi-gigabyte archives on their own runners. Only the JSON records fan in.
+      - name: Upload this runtime directly to the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$RELEASE_TAG" --json isDraft,targetCommitish | jq -e '.isDraft and .targetCommitish == env.GITHUB_SHA'
+          gh release upload "$RELEASE_TAG" dist/voice/*.zip* --clobber
+      - uses: actions/upload-artifact@v7
+        with:
+          name: record-${{ matrix.os }}-${{ matrix.backend }}
+          path: dist/voice/kohami-voice-*.json
+          if-no-files-found: error
+          overwrite: true
+
+  catalog:
+    needs: runtime
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: record-*
+          merge-multiple: true
+          path: metadata
+      - name: Assemble the desktop download catalog
+        run: |
+          python3 voice/build_pack.py catalog --repo "$GH_REPO" --tag "$RELEASE_TAG" \
+            --out voice/assets.json metadata/kohami-voice-*.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-catalog
+          path: voice/assets.json
+          if-no-files-found: error
+          overwrite: true
+
+  desktop:
+    needs: catalog
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            platform: linux-x86_64
-            asset: kohami-linux-x86_64.tar.gz
+          - os: ubuntu-22.04
+            asset: Kohami.AppImage
           - os: windows-2022
-            platform: windows-x86_64
-            asset: target/release/kohami.exe
+            asset: Kohami-Setup.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-catalog
+          path: voice
       - if: runner.os == 'Linux'
         name: Install Linux build libraries
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libvulkan-dev libgl1-mesa-dev
@@ -33,34 +150,65 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Build the desktop executable
+      - name: Compile Kohami with the release catalog
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          KOHAMI_RELEASE_REPO: ${{ github.repository }}
+          KOHAMI_RELEASE_TAG: ${{ inputs.release_tag }}
         run: cargo build --locked --release --bin kohami
       - if: runner.os == 'Linux'
-        name: Package the Linux executable
-        run: tar -czf kohami-linux-x86_64.tar.gz -C target/release kohami
-      - uses: actions/upload-artifact@v4
+        name: Package Linux AppImage
+        run: bash packaging/appimage.sh
+      - if: runner.os == 'Windows'
+        name: Package Windows per-user installer
+        run: |
+          New-Item -ItemType Directory -Path dist
+          magick -background none packaging/kohami.svg -define icon:auto-resize=256,128,64,48,32,16 dist/kohami.ico
+          $crt = Get-Item "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT" | Select-Object -First 1
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DRedist=$($crt.FullName)" "/DReleaseTag=$env:RELEASE_TAG" packaging/kohami.iss
+      - uses: actions/upload-artifact@v7
         with:
-          name: kohami-desktop-${{ matrix.platform }}
-          path: ${{ matrix.asset }}
+          name: release-${{ matrix.os }}
+          path: dist/${{ matrix.asset }}
           if-no-files-found: error
+          compression-level: 0
+          overwrite: true
 
-  release:
-    needs: build
+  publish:
+    needs: desktop
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          pattern: kohami-desktop-*
+          pattern: release-*
           merge-multiple: true
-          path: release-assets
-      - name: Publish both desktop builds
+      - name: Verify uploaded runtime sizes and SHA-256 digests, then publish both downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
-            --title "Kohami $RELEASE_TAG" --notes 'Desktop builds for Linux and Windows (x86-64).' \
-            -- "$RELEASE_TAG" release-assets/kohami-linux-x86_64.tar.gz release-assets/kohami.exe
-          gh release edit --repo "$GITHUB_REPOSITORY" --draft=false -- "$RELEASE_TAG"
+          gh release view "$RELEASE_TAG" --json isDraft,targetCommitish,assets |
+            jq -e --slurpfile catalog assets.json '
+              .isDraft and .targetCommitish == env.GITHUB_SHA and
+              (.assets as $files | all(($catalog[0].runtime_packs[], $catalog[0].shared_runtimes[]) | .parts[];
+                . as $part | any($files[];
+                  .name == ($part.url | split("/") | last) and .state == "uploaded" and
+                  .size == $part.bytes and .digest == ("sha256:" + $part.sha256))))'
+          files=(Kohami-Setup.exe Kohami.AppImage assets.json)
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+          uploaded=$(gh release view "$RELEASE_TAG" --json assets,tagName,isPrerelease)
+          for file in "${files[@]}"; do
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            jq -e --arg file "$file" --arg digest "sha256:$digest" --argjson size "$(stat -c %s "$file")" \
+              'any(.assets[]; .name == $file and .state == "uploaded" and .size == $size and .digest == $digest)' <<< "$uploaded"
+          done
+          jq -e '{tag_name: .tagName, prerelease: .isPrerelease, assets: [
+            .assets[] | select(.name == "Kohami.AppImage" or .name == "Kohami-Setup.exe") |
+            {name, state, size, digest, browser_download_url: .url}
+          ]} | select(.tag_name == env.RELEASE_TAG and (.assets | length) == 2)' <<< "$uploaded" > updates.json
+          gh release upload "$RELEASE_TAG" updates.json --clobber
+          gh release view "$RELEASE_TAG" --json assets |
+            jq -e --arg digest "sha256:$(sha256sum updates.json | cut -d' ' -f1)" \
+              'any(.assets[]; .name == "updates.json" and .state == "uploaded" and .digest == $digest)'
+          gh release edit "$RELEASE_TAG" --draft=false

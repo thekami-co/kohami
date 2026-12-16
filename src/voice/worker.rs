@@ -24,7 +24,7 @@ use super::{
 const MAX_HEADER: usize = 1024 * 1024;
 const MAX_AUDIO: usize = 16 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(120);
-// The app supplies the worker so installed dependency packs need not be re-downloaded.
+// The shared runtime contains dictation.py, but no separate Supertonic script.
 const SPEECH_WORKER: &str = include_str!("../../voice/worker.py");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,12 +179,20 @@ enum Response {
 
 impl Worker {
     pub(crate) async fn launch(config: &WorkerConfig, cancel: &CancellationToken) -> Result<Self> {
-        let (runtime, python) = match config {
-            WorkerConfig::Rvc { runtime, .. } => (runtime, "python/bin/python3.12"),
-            WorkerConfig::Supertonic { runtime, .. } => (runtime, "python/bin/python3.11"),
+        let (runtime, cmd) = match config {
+            WorkerConfig::Rvc { runtime, .. } => {
+                // Keep the worker paired with its smoke-tested dependencies even
+                // when the desktop has been updated but the user deferred voice.
+                let mut cmd = Command::new(interpreter(runtime, "python/bin/python3.12"));
+                cmd.args(["-I", "-u"]).arg(runtime.join("worker.py"));
+                (runtime, cmd)
+            }
+            WorkerConfig::Supertonic { runtime, .. } => {
+                let mut cmd = Command::new(interpreter(runtime, "python/bin/python3.11"));
+                cmd.args(["-I", "-u", "-c", SPEECH_WORKER]);
+                (runtime, cmd)
+            }
         };
-        let mut cmd = Command::new(interpreter(runtime, python));
-        cmd.args(["-I", "-u", "-c", SPEECH_WORKER]);
         Self::launch_process(cmd, runtime, config.load()?, cancel).await
     }
 

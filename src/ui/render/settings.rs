@@ -180,6 +180,7 @@ impl Kohami {
             (Section::Voice, "Voice & audio", "icons/volume-2.svg"),
             (Section::Web, "Web search", "icons/globe.svg"),
             (Section::Skills, "Skills", "icons/plug.svg"),
+            (Section::Updates, "Updates", "icons/download.svg"),
         ] {
             items = items.child(
                 Button::new(title)
@@ -264,6 +265,7 @@ impl Kohami {
                         .child(label(SharedString::from(format!("delete-memory-{id}")),"Delete").text_color(p.danger).on_click(cx.listener(move|s,_,w,c|s.open_modal(Modal::DeleteMemory(id,rev),w,c)))))
                 }))).child(row().justify_end().child(label("clear-memories","Clear all memories").text_color(p.danger).on_click(cx.listener(|s,_,w,c|s.open_modal(Modal::ClearMemory,w,c))))),
             Section::Voice=>self.render_voice_settings(p,window,cx),
+            Section::Updates => self.render_updates(s, p, cx),
             Section::Web=>col().gap_3().child(caption("Web search",p)).child(card(p)
                 .child(setting(p,"Web search","Off by default. Review the exact query before it leaves this device.",label("web-enabled",if s.web_search_enabled{"On"}else{"Off"}).toggled(s.web_search_enabled).on_click(cx.listener(|s,_,w,c|s.toggle_web(w,c)))))
                 .child(line(p)).child(setting(p,"Search provider","Changing providers turns off web search.",row().child(label("you","You.com").aria_selected(self.provider()==Provider::You).when(self.provider()==Provider::You,|b|b.bg(p.elevated)).on_click(cx.listener(|s,_,w,c|s.select_provider("you",w,c))))

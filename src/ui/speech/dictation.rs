@@ -1,15 +1,10 @@
 use super::*;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Placement {
-    Chat,
-    Settings,
-    Onboarding,
-}
+use gpui_kit::base::Disableable as _;
 
 impl Kohami {
     pub(in crate::ui) fn install_dictation(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.saving_before_close
+            || self.updates.updating_voice()
             || matches!(
                 self.speech.dictation_install,
                 DictationInstall::Running { .. }
@@ -17,7 +12,7 @@ impl Kohami {
         {
             return;
         }
-        let download_bytes = match &self.speech.dictation_offer {
+        let download_bytes = match self.speech.dictation_offer() {
             Ok((download, _)) => *download,
             Err(error) => {
                 self.speech.dictation_install = DictationInstall::Failed(error.clone());
@@ -33,6 +28,7 @@ impl Kohami {
             total: download_bytes,
             ..InstallProgress::default()
         };
+        self.updates.invalidate_voice_offer();
         self.speech.dictation_install = DictationInstall::Running {
             cancel: cancel.clone(),
             progress,
@@ -59,6 +55,7 @@ impl Kohami {
             let result = task.await;
             let _ = cx.update(|_, cx| {
                 weak.update(cx, |s, cx| {
+                    s.speech.dictation_offer.take();
                     s.speech.dictation_install = match result {
                         Ok(Ok(())) => DictationInstall::Installed,
                         _ if cancel.is_cancelled() => DictationInstall::Cancelled,
@@ -99,6 +96,10 @@ impl Kohami {
             return;
         }
         if self.loading_page || self.saving_before_close {
+            return;
+        }
+        if self.updates.updating_voice() {
+            self.open_settings(Section::Updates, window, cx);
             return;
         }
         if !self.speech.dictation_ready()
@@ -224,32 +225,7 @@ impl Kohami {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        self.dictation_panel(
-            if settings {
-                Placement::Settings
-            } else {
-                Placement::Chat
-            },
-            p,
-            cx,
-        )
-    }
-
-    pub(in crate::ui) fn render_onboarding_dictation(
-        &self,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        self.dictation_panel(Placement::Onboarding, p, cx)
-    }
-
-    fn dictation_panel(
-        &self,
-        placement: Placement,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if placement == Placement::Chat && !self.speech.dictation_installing() {
+        if !settings && !self.speech.dictation_installing() {
             return None;
         }
         let ready = self.speech.dictation_ready();
@@ -263,12 +239,9 @@ impl Kohami {
                 text = "Ready. Use the microphone in chat to dictate an editable draft.".into();
             }
             DictationInstall::Idle | DictationInstall::Installed => {
-                text = if placement == Placement::Onboarding {
-                    "Download the speech model to use the mic in chat."
-                } else {
+                text =
                     "Dictate an editable draft without sending microphone audio off this device."
-                }
-                .into();
+                        .into();
             }
             DictationInstall::Running { cancel, progress } => {
                 text = if cancel.is_cancelled() {
@@ -287,26 +260,14 @@ impl Kohami {
                     bytes = Some(if progress.total > 0 {
                         format!(
                             "{} / {} downloaded",
-                            dictation_bytes(progress.received),
-                            dictation_bytes(progress.total),
+                            download_size(progress.received),
+                            download_size(progress.total),
                         )
                     } else {
-                        format!("{} downloaded", dictation_bytes(progress.received))
+                        format!("{} downloaded", download_size(progress.received))
                     });
                 }
-                if progress.total > 0 && !matches!(progress.stage, InstallStage::Checking) {
-                    let fraction =
-                        progress.received.min(progress.total) as f32 / progress.total as f32;
-                    progress_bar = Some(
-                        div().h(px(4.)).w_full().rounded(px(2.)).bg(p.line).child(
-                            div()
-                                .h_full()
-                                .w(relative(fraction))
-                                .rounded(px(2.))
-                                .bg(p.accent),
-                        ),
-                    );
-                }
+                progress_bar = crate::ui::render::install_progress_bar(*progress, p);
                 if !cancel.is_cancelled() {
                     action = Some(
                         Button::new("cancel-dictation-download")
@@ -329,12 +290,8 @@ impl Kohami {
                 error = Some(message.clone());
             }
         }
-        let idle = !matches!(
-            self.speech.dictation_install,
-            DictationInstall::Running { .. }
-        );
-        let size = if idle && (!ready || placement == Placement::Settings) {
-            match &self.speech.dictation_offer {
+        let size = if !self.speech.dictation_installing() {
+            match self.speech.dictation_offer() {
                 Ok((download, disk)) => {
                     let retry = matches!(
                         self.speech.dictation_install,
@@ -342,6 +299,7 @@ impl Kohami {
                     );
                     action = Some(
                         Button::new("download-dictation")
+                            .disabled(self.updates.updating_voice())
                             .when(ready && !retry, |b| b.ghost())
                             .when(!ready || retry, |b| b.primary())
                             .small()
@@ -406,16 +364,7 @@ impl Kohami {
 fn dictation_size(download: u64, disk: u64) -> String {
     format!(
         "Parakeet Unified English 0.6B from Hugging Face (NVIDIA Open Model License).\n{} download · up to {} free storage required.",
-        dictation_bytes(download),
-        dictation_bytes(disk)
+        download_size(download),
+        download_size(disk)
     )
-}
-
-fn dictation_bytes(bytes: u64) -> String {
-    match bytes {
-        0..1_000 => format!("{bytes} B"),
-        1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1_000.),
-        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1_000_000.),
-        _ => format!("{:.2} GB", bytes as f64 / 1_000_000_000.),
-    }
 }

@@ -1,64 +1,23 @@
-name: Desktop builds with offline dictation
+name: Dictation GPU smoke test
 
 on:
   workflow_dispatch:
-    inputs:
-      gpu_smoke:
-        description: Run real-model transcription on the self-hosted Vulkan GPU runner
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
-  desktop:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux-x86_64
-          - os: windows-2022
-            platform: windows-x86_64
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: '0.13.7'
-      - if: runner.os == 'Linux'
-        name: Install Linux build libraries and Vulkan loader
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libvulkan-dev libgl1-mesa-dev
-      - if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-      - name: Build the desktop executable
-        run: cargo build --locked --release --bin kohami
-      - name: Bundle and smoke-test the relocated application layout
-        run: uv run --no-project --python 3.11.18 --managed-python python voice/build_dictation.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kohami-dictation-${{ matrix.platform }}
-          path: dist/dictation/*.zip
-          if-no-files-found: error
-          compression-level: 0
-
   gpu-smoke:
-    if: inputs.gpu_smoke
     runs-on: [self-hosted, linux, x64, vulkan-gpu]
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.7'
       - name: Build and transcribe on the physical GPU
         run: |
-          cargo build --locked --release --bin kohami
           espeak-ng -w "$RUNNER_TEMP/kohami-source.wav" "Hello, how are you?"
           ffmpeg -nostdin -y -i "$RUNNER_TEMP/kohami-source.wav" -ac 1 -ar 16000 -c:a pcm_s16le "$RUNNER_TEMP/kohami-smoke.wav"
           uv run --no-project --python 3.11.18 --managed-python python voice/build_dictation.py \
-            --require-gpu --gpu-sample "$RUNNER_TEMP/kohami-smoke.wav"
+            --revision "$GITHUB_SHA" --require-gpu --gpu-sample "$RUNNER_TEMP/kohami-smoke.wav"

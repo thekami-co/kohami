@@ -165,6 +165,16 @@ fn open_connection(path: &Path) -> Result<(Connection, bool)> {
             2 => {}
             _ => bail!("Unsupported SQLite schema version {version}"),
         }
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('settings') WHERE name='auto_updates')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            tx.execute_batch(
+                "ALTER TABLE settings ADD COLUMN auto_updates INTEGER NOT NULL DEFAULT 1
+                 CHECK (auto_updates IN (0, 1));",
+            )?;
+        }
         tx.execute(
             "UPDATE messages SET status = 'interrupted' WHERE status = 'pending'",
             [],
@@ -187,6 +197,7 @@ pub struct Settings {
     pub theme: String,
     pub font: String,
     pub reduced_motion: bool,
+    pub auto_updates: bool,
     pub model: Option<String>,
     pub last_page_id: i64,
     pub memory_enabled: bool,
@@ -244,7 +255,7 @@ fn read_settings(c: &Connection) -> Result<Settings> {
     Ok(c.query_row(
         "SELECT name, system_prompt, theme, font, reduced_motion, model, last_page_id,
                 memory_enabled, web_search_enabled, search_provider, speak_replies,
-                rvc_enabled, rvc_model, rvc_index, avatar_png, pitch, index_mix
+                rvc_enabled, rvc_model, rvc_index, avatar_png, pitch, index_mix, auto_updates
          FROM settings JOIN rvc_tuning USING (id)
          WHERE settings.id = 1",
         [],
@@ -255,6 +266,7 @@ fn read_settings(c: &Connection) -> Result<Settings> {
                 theme: r.get(2)?,
                 font: r.get(3)?,
                 reduced_motion: r.get(4)?,
+                auto_updates: r.get(17)?,
                 model: r.get(5)?,
                 last_page_id: r.get(6)?,
                 memory_enabled: r.get(7)?,
@@ -301,7 +313,7 @@ fn write_settings(c: &Connection, update: impl FnOnce(&mut Settings)) -> Result<
         "UPDATE settings SET name=?1, system_prompt=?2, theme=?3, font=?4, reduced_motion=?5,
                 model=?6, last_page_id=?7, memory_enabled=?8, web_search_enabled=?9,
                 search_provider=?10, speak_replies=?11, rvc_enabled=?12, rvc_model=?13,
-                rvc_index=?14, avatar_png=?15 WHERE id=1",
+                rvc_index=?14, avatar_png=?15, auto_updates=?16 WHERE id=1",
         params![
             s.name,
             s.system_prompt,
@@ -317,7 +329,8 @@ fn write_settings(c: &Connection, update: impl FnOnce(&mut Settings)) -> Result<
             s.rvc_enabled,
             s.rvc_model,
             s.rvc_index,
-            s.avatar_png
+            s.avatar_png,
+            s.auto_updates
         ],
     )?;
     if s.rvc_tuning != previous_tuning {

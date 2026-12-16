@@ -34,8 +34,8 @@ enum DictationInstall {
 }
 
 pub(super) struct Speech {
-    service: Option<Voice>,
-    dictation_offer: Result<(u64, u64), String>,
+    pub(super) service: Option<Voice>,
+    dictation_offer: std::cell::OnceCell<Result<(u64, u64), String>>,
     live: Option<(Mode, CancellationToken)>,
     serial: u64,
     dictate_stop: Option<CancellationToken>,
@@ -50,18 +50,9 @@ pub(super) struct Speech {
 impl Speech {
     pub fn new() -> Self {
         let service = store::data_dir().ok().map(Voice::new);
-        let dictation_offer = service
-            .as_ref()
-            .ok_or_else(|| "The app data folder isn’t available.".to_owned())
-            .and_then(|voice| {
-                voice
-                    .dictation_offer()
-                    .map(|offer| (offer.download_bytes, offer.disk_bytes))
-                    .map_err(|err| format!("{err:#}"))
-            });
         Self {
             service,
-            dictation_offer,
+            dictation_offer: std::cell::OnceCell::new(),
             live: None,
             serial: 0,
             dictate_stop: None,
@@ -96,6 +87,17 @@ impl Speech {
             Some(_) => "Dictating · Stop to insert text, Esc to discard",
         })
     }
+    pub(super) fn local_voice_offer(&self) -> Result<(u64, u64), &'static str> {
+        self.service
+            .as_ref()
+            .ok_or("Kohami can’t access its data folder. Check your folder permissions.")?
+            .offer(Pack::Supertonic)
+            .map(|offer| (offer.download_bytes, offer.disk_bytes))
+            .map_err(
+                |_| "Local voice isn’t available in this build. Try the latest Kohami release.",
+            )
+    }
+
     pub(super) fn local_voice_ready(&self) -> bool {
         self.service
             .as_ref()
@@ -114,6 +116,20 @@ impl Speech {
 
     pub fn dictation_ready(&self) -> bool {
         self.service.as_ref().is_some_and(Voice::dictation_ready)
+    }
+    fn dictation_offer(&self) -> &Result<(u64, u64), String> {
+        self.dictation_offer.get_or_init(|| {
+            self.service
+                .as_ref()
+                .ok_or_else(|| "The app data folder isn’t available.".to_owned())?
+                .dictation_offer()
+                .map(|offer| (offer.download_bytes, offer.disk_bytes))
+                .map_err(|err| format!("{err:#}"))
+        })
+    }
+    pub(super) fn invalidate_voice_offers(&mut self) {
+        self.dictation_offer.take();
+        self.dictation_install = DictationInstall::Idle;
     }
     pub(super) fn dictation_installing(&self) -> bool {
         matches!(self.dictation_install, DictationInstall::Running { .. })
@@ -184,6 +200,12 @@ impl Kohami {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AssistantVoice> {
+        if self.updates.updating_voice() {
+            if interactive {
+                self.open_settings(Section::Updates, window, cx);
+            }
+            return None;
+        }
         let custom = if let Some(s) = self.settings.as_ref().filter(|s| s.rvc_enabled) {
             let Some(voice) = s.rvc_model.as_deref().and_then(settings::resolve_voice) else {
                 if interactive {
@@ -230,7 +252,16 @@ impl Kohami {
                 "Microsoft Aria receives spoken text. RVC conversion runs on this device.",
             ),
         };
-        match Voice::offer(pack) {
+        let Some(service) = self.speech.service.as_ref() else {
+            return (
+                name,
+                "The app data folder isn’t available.".into(),
+                "",
+                false,
+                "",
+            );
+        };
+        match service.offer(pack) {
             Ok(offer) => {
                 let source = match pack {
                     Pack::Supertonic => "Model: Supertone’s Supertonic 3 (Open RAIL-M).".to_owned(),
@@ -265,12 +296,19 @@ impl Kohami {
         let Some(service) = self.speech.service.clone() else {
             return;
         };
-        if self.speech.install.is_some() {
+        if self.saving_before_close
+            || self.speech.install.is_some()
+            || self.updates.updating_voice()
+        {
             return;
+        }
+        if let Some(setup) = self.onboarding.as_mut() {
+            setup.voice_error = None;
         }
         self.stop_audio();
         let token = CancellationToken::new();
         self.speech.install = Some((pack, token.clone(), InstallProgress::default()));
+        self.updates.invalidate_voice_offer();
         let (send, mut recv) = tokio::sync::watch::channel(InstallProgress::default());
         let task = self
             .runtime
@@ -295,6 +333,22 @@ impl Kohami {
                         .install
                         .take()
                         .is_some_and(|(_, token, _)| token.is_cancelled());
+                    if pack == Pack::Supertonic {
+                        // The shared runtime may have installed even if the model failed.
+                        s.speech.dictation_offer.take();
+                        if let Some(setup) = s.onboarding.as_mut() {
+                            if !matches!(result, Ok(Ok(()))) {
+                                setup.voice_offer = s.speech.local_voice_offer();
+                                if !cancelled {
+                                    setup.voice_error = Some(
+                                        "Couldn’t install local voice. Check your connection and free disk space, then retry.",
+                                    );
+                                }
+                            }
+                            cx.notify();
+                            return;
+                        }
+                    }
                     match result {
                         Ok(Ok(())) => s.show_toast(
                             ToastKind::Success,
@@ -305,6 +359,11 @@ impl Kohami {
                             cx,
                         ),
                         Ok(Err(_)) if cancelled => cx.notify(),
+                        _ if pack == Pack::Supertonic => s.show_toast(
+                            ToastKind::Error,
+                            "Couldn’t install local voice. Check your connection and free disk space, then retry in Settings → Voice & audio.",
+                            cx,
+                        ),
                         Ok(Err(e)) => s.show_toast(ToastKind::Error, e.to_string(), cx),
                         Err(e) => s.show_toast(ToastKind::Error, e.to_string(), cx),
                     }

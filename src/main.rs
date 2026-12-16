@@ -9,6 +9,7 @@ mod ollama;
 mod store;
 mod tools;
 mod ui;
+mod updates;
 mod voice;
 
 use gpui_kit::*;

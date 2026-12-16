@@ -2,6 +2,7 @@ mod composer;
 mod onboarding;
 mod settings;
 mod transcript;
+mod updates;
 
 use super::*;
 use gpui_kit::base::{Disableable as _, FocusTrapElement as _, Selectable as _};
@@ -349,6 +350,7 @@ impl Kohami {
                             .child(self.chat_options(self.page, Panel::ChatOptions, p, cx)),
                     ),
             )
+            .children(self.update_notice(p, cx))
             .when_some(
                 self.active.as_ref().filter(|a| a.page != self.page),
                 |main, a| {
@@ -963,6 +965,25 @@ impl Kohami {
                     )
             }))
     }
+}
+
+pub(super) fn install_progress_bar(
+    progress: crate::voice::InstallProgress,
+    p: Palette,
+) -> Option<Div> {
+    if progress.total == 0 || progress.stage == crate::voice::InstallStage::Checking {
+        return None;
+    }
+    let fraction = progress.received.min(progress.total) as f32 / progress.total as f32;
+    Some(
+        div().h(px(4.)).w_full().rounded(px(2.)).bg(p.line).child(
+            div()
+                .h_full()
+                .w(relative(fraction))
+                .rounded(px(2.))
+                .bg(p.accent),
+        ),
+    )
 }
 
 pub(super) fn setting(

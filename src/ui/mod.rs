@@ -5,6 +5,7 @@ mod speech;
 mod theme;
 mod toast;
 mod turn;
+mod updates;
 
 use crate::{
     chat,
@@ -66,6 +67,7 @@ enum Section {
     Voice,
     Web,
     Skills,
+    Updates,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -123,6 +125,8 @@ struct Onboarding {
     step: SetupStep,
     target: DownloadTarget,
     ollama: OllamaCheck,
+    voice_offer: Result<(u64, u64), &'static str>,
+    voice_error: Option<&'static str>,
     focus: FocusHandle,
     transition: usize,
     error: Option<String>,
@@ -249,6 +253,7 @@ pub struct Kohami {
     brave_key: Option<Arc<BraveKey>>,
     brave_key_session: bool,
     speech: speech::Speech,
+    updates: updates::Updates,
 }
 
 impl Kohami {
@@ -397,6 +402,7 @@ impl Kohami {
             brave_key: None,
             brave_key_session: false,
             speech: speech::Speech::new(),
+            updates: updates::Updates::default(),
         };
         state.apply_theme(window, cx);
         state.open_store(window, cx);
@@ -485,6 +491,7 @@ impl Kohami {
                             state.begin_onboarding(window, cx);
                         } else {
                             state.refresh_models(window, cx);
+                            state.configure_updates(window, cx);
                         }
                     }
                     Err(e) => state.db_error = Some(format!("{e:#}")),
@@ -526,6 +533,7 @@ impl Kohami {
         self.stop_audio();
         self.speech.cancel_dictation_install();
         self.speech.cancel_voice_install();
+        self.updates.cancel();
         self.web_epoch.cancel();
         self.memory_epoch.cancel();
         if let Some(token) = &self.model_install {
@@ -717,6 +725,7 @@ impl Kohami {
         let web_changed = previous.web_search_enabled != settings.web_search_enabled
             || previous.search_provider != settings.search_provider;
         let memory_changed = previous.memory_enabled != settings.memory_enabled;
+        let updates_changed = previous.auto_updates != settings.auto_updates;
         if avatar_changed {
             self.avatar = settings.avatar_png.clone().map(image_asset);
         }
@@ -724,6 +733,9 @@ impl Kohami {
             self.set_composer_name(&settings.name, window, cx);
         }
         self.settings = Some(settings);
+        if updates_changed {
+            self.configure_updates(window, cx);
+        }
         if agent_changed && self.onboarding.is_none() {
             self.show_toast(ToastKind::Success, "Agent saved", cx);
         }
@@ -748,6 +760,15 @@ impl Kohami {
         self.composer.update(cx, |i, cx| {
             i.set_placeholder(format!("Message {name}…"), window, cx);
         });
+    }
+}
+
+fn download_size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1_000.),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1_000_000.),
+        _ => format!("{:.2} GB", bytes as f64 / 1_000_000_000.),
     }
 }
 

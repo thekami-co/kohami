@@ -291,6 +291,7 @@ fn settings_reasoning_and_pending_recovery_survive_worker_reopen() -> Result<()>
                 let chat = new_page(c, initial, false)?;
                 update_settings(c, |s| {
                     s.name = "Local name".into();
+                    s.auto_updates = false;
                     s.model = Some("test-model".into());
                     s.rvc_tuning = RvcTuning {
                         pitch: 7,
@@ -310,6 +311,7 @@ fn settings_reasoning_and_pending_recovery_survive_worker_reopen() -> Result<()>
         db.call(move |c| {
             let state = snapshot(c)?;
             assert_eq!(state.settings.name, "Local name");
+            assert!(!state.settings.auto_updates);
             assert_eq!(
                 state.settings.rvc_tuning,
                 RvcTuning {
@@ -380,12 +382,16 @@ async fn onboarding_does_not_interrupt_preexisting_profiles() -> Result<()> {
     {
         let (mut c, _) = open_connection(&path)?;
         update_settings(&mut c, |s| s.name = "Existing agent".into())?;
-        c.execute_batch("DROP TABLE pending_onboarding; DROP TABLE rvc_tuning;")?;
+        c.execute_batch(
+            "DROP TABLE pending_onboarding; DROP TABLE rvc_tuning;
+             ALTER TABLE settings DROP COLUMN auto_updates;",
+        )?;
     }
     let db = Db::open_at(path).await?;
     assert!(!db.needs_onboarding());
     let settings = db.call(snapshot).await?.settings;
     assert_eq!(settings.name, "Existing agent");
+    assert!(settings.auto_updates);
     assert_eq!(settings.rvc_tuning, RvcTuning::default());
     Ok(())
 }

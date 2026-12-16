@@ -1,4 +1,4 @@
-"""Bundle a built Kohami executable with its private, relocatable dictation runtime."""
+"""Build the shared, relocatable dictation and Supertonic runtime."""
 
 import argparse
 import io
@@ -12,14 +12,15 @@ import sys
 import tempfile
 import wave
 
-from build_common import copy_windows_crt, extract_archive, fetch, run, write_archive
+from build_common import (copy_windows_crt, extract_archive, fetch, run, runtime_fingerprint,
+                          sha256, write_archive)
 from worker import read_frame, send
 
 
 VOICE = Path(__file__).resolve().parent
 PYTHON = "3.11.18"
 WINDOWS = sys.platform == "win32"
-EXE = "kohami.exe" if WINDOWS else "kohami"
+LICENSE = "CPython PSF; ONNX Runtime MIT and other upstream notices included in the runtime"
 PYTHON_EXE = Path("python.exe" if WINDOWS else "bin/python3.11")
 SITE = Path("Lib/site-packages" if WINDOWS else "lib/python3.11/site-packages")
 
@@ -27,8 +28,6 @@ SITE = Path("Lib/site-packages" if WINDOWS else "lib/python3.11/site-packages")
 def build(args):
     if sys.platform not in {"win32", "linux"} or platform.machine().lower() not in {"amd64", "x86_64"}:
         raise RuntimeError("Build the dictation runtime on native Linux or Windows x86-64")
-    if not args.app.is_file():
-        raise FileNotFoundError(f"Build Kohami first; the executable was not found at {args.app}")
     args.out.mkdir(parents=True, exist_ok=True)
     run("uv", "--no-config", "python", "install", "--no-bin", PYTHON)
     managed = Path(run("uv", "--no-config", "python", "find", "--managed-python", PYTHON,
@@ -36,11 +35,11 @@ def build(args):
     prefix = Path(run(managed, "-I", "-X", "utf8", "-c", "import sys; print(sys.base_prefix)",
                       capture_output=True, text=True, encoding="utf-8")
                   .stdout.strip())
-    target = f"kohami-dictation-{'windows' if WINDOWS else 'linux'}-x86_64.zip"
+    system = "windows" if WINDOWS else "linux"
+    stem = f"kohami-voice-shared-{system}-x86_64"
     with tempfile.TemporaryDirectory(prefix="kohami-dictation-build-", dir=args.out) as temp:
         scratch = Path(temp).resolve()
-        bundle = scratch / "bundle"
-        runtime = bundle / "dictation-runtime"
+        runtime = scratch / "runtime"
         python = runtime / "python"
         shutil.copytree(prefix, python, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         if WINDOWS:
@@ -49,16 +48,20 @@ def build(args):
             "--target", python / SITE, "--only-binary", ":all:", "--require-hashes", "--link-mode", "copy",
             VOICE / "dictation-requirements.txt")
         shutil.copy2(VOICE / "dictation.py", runtime / "dictation.py")
-        shutil.copy2(args.app, bundle / EXE)
-        archive = scratch / target
-        write_archive(bundle, archive)
+        archive = scratch / (stem + ".zip")
+        write_archive(runtime, archive)
         # Verify from the ZIP, not the staging copy or a developer interpreter.
         moved = scratch / "relocated dictation é"
-        shutil.rmtree(bundle)
-        extract_archive(archive, moved, None if WINDOWS else 0o755)
-        smoke(moved / "dictation-runtime", args.gpu_sample, scratch / "models", args.supertonic_models)
-        archive.replace(args.out / target)
-    print(f"Bundled {args.out / target}")
+        shutil.rmtree(runtime)
+        entries = extract_archive(archive, moved, None if WINDOWS else 0o700)
+        smoke(moved, args.gpu_sample, scratch / "models", args.supertonic_models)
+        part = dict(filename=archive.name, bytes=archive.stat().st_size, sha256=sha256(archive),
+                    revision=args.revision, license=LICENSE)
+        fingerprint = runtime_fingerprint(PYTHON, VOICE / "dictation-requirements.txt", VOICE / "dictation.py")
+        record = dict(os=system, arch="x86_64", fingerprint=fingerprint,
+                      unpacked_bytes=sum(entry.file_size for entry in entries), parts=[part])
+        archive.replace(args.out / archive.name)
+        (args.out / (stem + ".json")).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
 
 def gpu_requests(sample, models):
@@ -206,9 +209,8 @@ assert worker['greedy_tokens'](np, Predictor(), np.array([[[0, 1]]], dtype=np.fl
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", type=Path, default=Path("target/release") / EXE,
-                        help="Path to the compiled Kohami executable")
-    parser.add_argument("--out", type=Path, default=Path("dist/dictation"))
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--out", type=Path, default=Path("dist/voice").resolve())
     parser.add_argument("--require-gpu", action="store_true", help="Require real-model GPU transcription")
     parser.add_argument("--gpu-sample", type=Path, help="Short 16 kHz mono PCM16 WAV containing 'hello'")
     parser.add_argument("--supertonic-models", type=Path,

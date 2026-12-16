@@ -16,7 +16,7 @@ from threading import Event, Timer
 from urllib.parse import quote
 import wave
 
-from build_common import copy_windows_crt, extract_archive, fetch, run, sha256, write_archive
+from build_common import copy_windows_crt, extract_archive, fetch, run, runtime_fingerprint, write_archive
 
 VOICE = Path(__file__).resolve().parent
 PYTHON = "3.12.14"
@@ -111,7 +111,8 @@ def build(args):
         unpacked_size = sum(entry.file_size for entry in entries)
         smoke(relocated, args.backend, args.models, require_gpu=args.require_gpu)
         shutil.rmtree(relocated)
-        record = dict(pack="rvc", backend=args.backend, os=OS, arch="x86_64",
+        fingerprint = runtime_fingerprint(PYTHON, VOICE / "pyproject.toml", VOICE / "uv.lock", VOICE / "worker.py")
+        record = dict(pack="rvc", backend=args.backend, os=OS, arch="x86_64", fingerprint=fingerprint,
                       unpacked_bytes=unpacked_size, parts=split_archive(archive, args.out, args.revision))
         (args.out / (stem + ".json")).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
@@ -271,27 +272,51 @@ def catalog(args):
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo) or not re.fullmatch(r"[\w.-]+", args.tag):
         raise ValueError("Expected a GitHub owner/repository and a simple release tag")
     manifest = json.loads((VOICE / "assets.json").read_text(encoding="utf-8"))
-    records = {}
+    systems = ("linux", "windows")
+    packs = {}
+    shared = {}
+    revisions = set()
+    # Each native builder hashes its own smoke-tested archive before uploading metadata.
     for source in args.fragments:
         record = json.loads(source.read_text(encoding="utf-8"))
-        key = record["pack"], record["backend"], record["os"], record["arch"]
-        if not record["parts"]:
-            raise RuntimeError(f"No archive parts for {key}")
-        stem = f"kohami-voice-{'-'.join(key)}.zip"
-        for index, part in enumerate(record["parts"], 1):
-            artifact = part.pop("filename")
-            if artifact != f"{stem}.{index:03}":
-                raise RuntimeError(f"Unexpected filename or order for {artifact}")
-            archive = source.with_name(artifact)
-            if not 0 < part["bytes"] <= PART_BYTES or archive.stat().st_size != part["bytes"] or sha256(archive) != part["sha256"]:
-                raise RuntimeError(f"Pack artifact does not match its metadata: {artifact}")
-            part["url"] = f"https://github.com/{args.repo}/releases/download/{quote(args.tag)}/{quote(artifact)}"
+        system = record["os"]
+        parts = record["parts"]
+        if (system not in systems or record["arch"] != "x86_64" or not parts
+                or not re.fullmatch(r"[0-9a-f]{64}", record.get("fingerprint", ""))
+                or type(record["unpacked_bytes"]) is not int or record["unpacked_bytes"] <= 0):
+            raise RuntimeError(f"Invalid runtime metadata in {source}")
+        if "pack" in record or "backend" in record:
+            if record["pack"] != "rvc" or record["backend"] not in BACKENDS:
+                raise RuntimeError(f"Unknown runtime pack in {source}")
+            key = record["backend"], system
+            records = packs
+            stem = f"kohami-voice-rvc-{record['backend']}-{system}-x86_64.zip"
+        else:
+            if len(parts) != 1:
+                raise RuntimeError(f"Expected a single shared archive in {source}")
+            key = system
+            records = shared
+            stem = f"kohami-voice-shared-{system}-x86_64.zip"
         if key in records:
-            raise RuntimeError(f"Duplicate pack artifact for {key}")
+            raise RuntimeError(f"Duplicate runtime for {key}")
         records[key] = record
-    if set(records) != {("rvc", backend, os, "x86_64") for backend in BACKENDS for os in ("linux", "windows")}:
-        raise RuntimeError("All four verified NVIDIA and AMD runtime packs for Linux and Windows are required")
-    manifest["runtime_packs"] = [records[key] for key in sorted(records)]
+        for index, part in enumerate(parts, 1):
+            artifact = part.pop("filename")
+            expected = stem if records is shared else f"{stem}.{index:03}"
+            if artifact != expected:
+                raise RuntimeError(f"Unexpected filename or order for {artifact}")
+            if (type(part["bytes"]) is not int or not 0 < part["bytes"] <= PART_BYTES
+                    or not re.fullmatch(r"[0-9a-f]{64}", part["sha256"])
+                    or not part["revision"].strip() or not part["license"].strip()):
+                raise RuntimeError(f"Invalid archive metadata for {artifact}")
+            revisions.add(part["revision"])
+            part["url"] = f"https://github.com/{args.repo}/releases/download/{quote(args.tag)}/{quote(artifact)}"
+    if len(packs) != len(BACKENDS) * len(systems) or len(shared) != len(systems):
+        raise RuntimeError("Shared, NVIDIA and AMD runtimes for both Linux and Windows are required")
+    if len(revisions) != 1:
+        raise RuntimeError("All runtime archives must come from the same revision")
+    manifest["runtime_packs"] = [packs[key] for key in sorted(packs)]
+    manifest["shared_runtimes"] = [shared[key] for key in sorted(shared)]
     args.out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 

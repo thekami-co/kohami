@@ -15,7 +15,7 @@ impl SetupStep {
         match self {
             Self::Ollama => "icons/cpu.svg",
             Self::Agent => "icons/square-pen.svg",
-            Self::Voice => "icons/mic.svg",
+            Self::Voice => "icons/volume-2.svg",
         }
     }
 
@@ -30,8 +30,8 @@ impl SetupStep {
                 "Choose a name, add a picture, and write optional instructions.",
             ),
             Self::Voice => (
-                "Set up voice",
-                "Have Kohami read replies aloud or dictate drafts. Both can run on this device.",
+                "Give your assistant a voice",
+                "Kohami can read replies aloud offline using your CPU. No GPU required.",
             ),
         }
     }
@@ -78,6 +78,8 @@ impl Kohami {
             step: SetupStep::Ollama,
             target: DownloadTarget::current(),
             ollama: OllamaCheck::Checking,
+            voice_offer: self.speech.local_voice_offer(),
+            voice_error: None,
             focus: cx.focus_handle(),
             transition: 0,
             error: None,
@@ -176,6 +178,7 @@ impl Kohami {
                 Ok(settings) => {
                     state.apply_saved_settings(settings, w, c);
                     let setup = state.onboarding.take().expect("onboarding is saving");
+                    state.configure_updates(w, c);
                     state.agent_avatar = None;
                     if setup.ollama != OllamaCheck::Checked(LocalStatus::Running) {
                         state.refresh_models(w, c);
@@ -221,32 +224,18 @@ impl Kohami {
         let controls = match setup.step {
             SetupStep::Ollama => self.render_ollama_setup(setup, p, cx),
             SetupStep::Agent => self.render_agent_setup(setup, p, cx),
-            SetupStep::Voice => col()
-                .gap_2()
-                .children(self.render_voice_support(crate::voice::Pack::Supertonic, true, p, cx))
-                .children(self.render_onboarding_dictation(p, cx))
-                .child(sub(
-                    if self.speech.dictation_installing() || self.speech.voice_installing() {
-                        "You can open chat while the download finishes."
-                    } else {
-                        "Optional. You can set this up anytime in Settings → Voice & audio."
-                    },
-                    p,
-                )),
+            SetupStep::Voice => self.render_voice_setup(setup, p, cx),
         };
-        let ready = self.speech.dictation_ready() || self.speech.local_voice_ready();
-        let action = match setup.step {
-            SetupStep::Ollama if self.models.is_empty() => "Set up later",
-            SetupStep::Ollama | SetupStep::Agent => "Continue",
-            SetupStep::Voice if self.saving_settings => "Saving setup…",
+        let (action, skip) = match setup.step {
+            SetupStep::Ollama if self.models.is_empty() => ("Set up later", true),
+            SetupStep::Ollama | SetupStep::Agent => ("Continue", false),
+            SetupStep::Voice if self.saving_settings => ("Saving setup…", false),
             SetupStep::Voice
-                if ready
-                    || self.speech.dictation_installing()
-                    || self.speech.voice_installing() =>
+                if self.speech.local_voice_ready() || self.speech.voice_installing() =>
             {
-                "Open chat"
+                ("Open chat", false)
             }
-            SetupStep::Voice => "Skip voice setup",
+            SetupStep::Voice => ("Skip for now", true),
         };
         let step = setup.step;
         let footer = row()
@@ -275,14 +264,8 @@ impl Kohami {
             })
             .child(
                 setup_button("setup-next", action)
-                    .when(
-                        action == "Skip voice setup" || action == "Set up later",
-                        |b| b.outline(),
-                    )
-                    .when(
-                        action != "Skip voice setup" && action != "Set up later",
-                        |b| b.primary(),
-                    )
+                    .when(skip, |b| b.outline())
+                    .when(!skip, |b| b.primary())
                     .icon(Icon::empty().path("icons/arrow-right.svg"))
                     .disabled(
                         self.saving_settings
@@ -453,6 +436,75 @@ impl Kohami {
             .size_full()
             .child(stage)
             .into_any_element()
+    }
+
+    fn render_voice_setup(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {
+        use crate::voice::Pack;
+
+        let card = col()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(p.line)
+            .bg(p.surface);
+        let body = col().gap_2();
+        if let Some((details, cancel, progress)) = self.voice_install_controls(Pack::Supertonic, cx)
+        {
+            return body
+                .child(
+                    card.child(setting(
+                        p,
+                        "Local voice",
+                        details,
+                        cancel.ghost().h(px(36.)),
+                    ))
+                    .when_some(install_progress_bar(progress, p), |d, bar| {
+                        d.child(div().px_3().pb_3().child(bar))
+                    }),
+                )
+                .child(sub(
+                    "You can open chat now. Manage the download in Settings → Voice & audio.",
+                    p,
+                ));
+        }
+        if self.speech.local_voice_ready() {
+            return card
+                .p_3()
+                .gap_1()
+                .child(
+                    LiveRegion::new("setup-voice-ready", "Local voice is ready.")
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(sub("Choose Read aloud on a reply to hear it.", p));
+        }
+        let (download, disk) = match setup.voice_offer {
+            Ok(size) => size,
+            Err(error) => {
+                return body
+                    .child(LiveRegion::new("setup-voice-unavailable", error).text_color(p.danger));
+            }
+        };
+        let action = if setup.voice_error.is_some() {
+            "Retry"
+        } else {
+            "Install"
+        };
+        let install = setup_button("supertonic-install", action)
+            .primary()
+            .disabled(self.saving_settings)
+            .on_click(cx.listener(|s, _, w, c| s.install_voice(Pack::Supertonic, w, c)));
+        let size = format!(
+            "{} MB download · {} MB free space required",
+            download.div_ceil(1_000_000),
+            disk.div_ceil(1_000_000),
+        );
+        body.child(card.child(setting(p, "Local voice", size, install)))
+            .when_some(setup.voice_error, |d, error| {
+                d.child(LiveRegion::new("setup-voice-error", error).text_color(p.danger))
+            })
+            .child(sub(
+                "You can install this later in Settings → Voice & audio.",
+                p,
+            ))
     }
 
     fn render_ollama_setup(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {

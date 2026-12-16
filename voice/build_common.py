@@ -18,6 +18,15 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def runtime_fingerprint(python, *inputs):
+    # Neither the desktop commit nor ZIP metadata identifies a runtime change.
+    digest = hashlib.sha256(python.encode("ascii"))
+    for path in inputs:
+        digest.update(b"\0" + path.name.encode("utf-8") + b"\0")
+        digest.update(path.read_text(encoding="utf-8").encode("utf-8"))
+    return digest.hexdigest()
+
+
 def fetch(url, path, digest, size=None):
     if path.is_file() and (size is None or path.stat().st_size == size) and sha256(path) == digest:
         return
