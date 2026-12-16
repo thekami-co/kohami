@@ -1,0 +1,66 @@
+name: Desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: New tag for the desktop release
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            asset: kohami-linux-x86_64.tar.gz
+          - os: windows-2022
+            platform: windows-x86_64
+            asset: target/release/kohami.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        name: Install Linux build libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libvulkan-dev libgl1-mesa-dev
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build the desktop executable
+        run: cargo build --locked --release --bin kohami
+      - if: runner.os == 'Linux'
+        name: Package the Linux executable
+        run: tar -czf kohami-linux-x86_64.tar.gz -C target/release kohami
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kohami-desktop-${{ matrix.platform }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kohami-desktop-*
+          merge-multiple: true
+          path: release-assets
+      - name: Publish both desktop builds
+        run: |
+          gh release create --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Kohami $RELEASE_TAG" --notes 'Desktop builds for Linux and Windows (x86-64).' \
+            -- "$RELEASE_TAG" release-assets/kohami-linux-x86_64.tar.gz release-assets/kohami.exe
+          gh release edit --repo "$GITHUB_REPOSITORY" --draft=false -- "$RELEASE_TAG"
