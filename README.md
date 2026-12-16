@@ -10,8 +10,7 @@
 <p align="center"><strong>Local AI, MAde easy for Cute people.</strong></p>
 
 <p align="center">
-  A desktop app for chatting with AI on your own computer.<br>
-  Type a message, speak it, or listen to the reply.
+  A desktop app for chatting with AI on your own computer.
 </p>
 
 <p align="center">
@@ -26,9 +25,10 @@
 
 ## What you can do
 
-- **Chat locally.** Ask questions, brainstorm, or pick up an earlier conversation. Your chat history is stored on this device.
+- **Chat locally.** Ask questions, brainstorm, or pick up an earlier conversation. Kohami saves your chat history on this device.
 - **Talk instead of typing.** With the optional voice downloads, dictate a message, listen to a reply, or start a voice call.
-- **Make your assistant yours.** Give it a name, add a picture, and set instructions for how it should respond.
-- **More Coming Soon.** Kohami is still in early development, and we’re working on more features like image generation, code execution, and more.
+- **Make your assistant yours.** Give it a name, add a picture, and tell it how to respond.
+
+Kohami is still in early development. We’re working on more fun stuff
 
 Found a bug? [Open a GitHub issue](https://github.com/thekami-co/kohami/issues). For pricing or purchase questions, [ask in TheKami Discord](https://www.thekami.tech/discord).
