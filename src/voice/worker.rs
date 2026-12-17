@@ -21,81 +21,39 @@ use super::{
     audio::{MAX_SAMPLES, Playback, RATE},
 };
 
-const MAX_HEADER: usize = 1024 * 1024;
+pub(super) const MAX_HEADER: usize = 1024 * 1024;
 const MAX_AUDIO: usize = 16 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(120);
-// The shared runtime contains dictation.py, but no separate Supertonic script.
-const SPEECH_WORKER: &str = include_str!("../../voice/worker.py");
+pub(crate) const SPEECH_ARG: &str = "--speech-worker";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomVoice {
     pub model: PathBuf,
     pub index: Option<PathBuf>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum WorkerConfig {
     Rvc {
-        runtime: PathBuf,
+        models: PathBuf,
         assets: PathBuf,
-        backend: &'static str,
         custom: Option<(CustomVoice, RvcTuning)>,
     },
     Supertonic {
-        runtime: PathBuf,
         models: PathBuf,
     },
 }
 
 impl WorkerConfig {
-    fn load(&self) -> Result<Value> {
-        let (asset_dir, backend, custom) = match self {
-            Self::Rvc {
-                assets,
-                backend,
-                custom,
-                ..
-            } => (assets, backend, custom),
-            Self::Supertonic { models, .. } => {
-                return Ok(json!({
-                    "backend": "supertonic",
-                    "supertonic_dir": serde_json::to_value(models)
-                        .context("The voice directory path is not valid Unicode.")?,
-                }));
-            }
-        };
-        let mut assets = serde_json::Map::new();
-        for (key, path) in [("hubert", "hubert"), ("rmvpe", "rmvpe.pt")] {
-            assets.insert(
-                key.into(),
-                serde_json::to_value(asset_dir.join(path))
-                    .context("The voice directory path is not valid Unicode.")?,
-            );
+    fn models(&self) -> &Path {
+        match self {
+            Self::Rvc { models, .. } | Self::Supertonic { models } => models,
         }
-        let mut fields = json!({"assets": assets, "backend": backend});
-        if let Some((voice, tuning)) = custom {
-            validate_path(&voice.model, "pth")?;
-            fields["rvc_model"] = serde_json::to_value(&voice.model)?;
-            fields["rvc_pitch"] = json!(tuning.pitch);
-            fields["rvc_index_mix"] = json!(tuning.index_mix);
-            if let Some(index) = &voice.index {
-                validate_path(index, "index")?;
-                fields["rvc_index"] = serde_json::to_value(index)?;
-            }
-        }
-        Ok(fields)
     }
 }
 
-pub(super) fn interpreter(runtime: &Path, linux_python: &str) -> PathBuf {
-    runtime.join(if cfg!(windows) {
-        "python/python.exe"
-    } else {
-        linux_python
-    })
-}
-
-fn validate_path(path: &Path, extension: &str) -> Result<()> {
+pub(super) fn validate_path(path: &Path, extension: &str) -> Result<()> {
     ensure!(
         path.is_absolute()
             && path.to_str().is_some()
@@ -105,6 +63,134 @@ fn validate_path(path: &Path, extension: &str) -> Result<()> {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)),
         "Choose a local .{extension} voice file."
     );
+    Ok(())
+}
+
+pub(super) fn session_builder() -> ort::Result<ort::session::builder::SessionBuilder> {
+    // Only one model runs at once. Do not let idle pools contend with local chat.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    Ok(ort::session::Session::builder()?
+        .with_intra_threads(threads)?
+        .with_intra_op_spinning(false)?)
+}
+
+pub(super) fn session(path: &Path) -> Result<ort::session::Session> {
+    session_builder()?.commit_from_file(path).with_context(|| {
+        format!(
+            "Could not load {}. Repair voice in Settings.",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    })
+}
+
+struct Speech {
+    base: super::supertonic::Supertonic,
+    conversion: Option<super::rvc::Conversion>,
+}
+
+impl Speech {
+    fn load(config: WorkerConfig) -> Result<Self> {
+        let base = super::supertonic::Supertonic::load(config.models())?;
+        let conversion = match config {
+            WorkerConfig::Supertonic { .. } => None,
+            WorkerConfig::Rvc { assets, custom, .. } => {
+                super::rvc::Conversion::load(&assets, custom)?
+            }
+        };
+        Ok(Self { base, conversion })
+    }
+
+    fn speak(&mut self, text: &str) -> Result<(u32, Vec<f32>)> {
+        ensure!(text.len() <= MAX_HEADER / 8, "Speech segment is too long.");
+        let (rate, samples) = self.base.speak(text)?;
+        match &mut self.conversion {
+            Some(rvc) => rvc.convert(samples, rate),
+            None => Ok((rate, samples)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum SpeechRequest {
+    Load {
+        id: u64,
+        bytes: usize,
+        config: WorkerConfig,
+    },
+    Speak {
+        id: u64,
+        bytes: usize,
+        text: String,
+    },
+}
+
+fn send(output: &mut impl std::io::Write, header: Value) -> Result<()> {
+    let bytes = serde_json::to_vec(&header)?;
+    output.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+    output.write_all(&bytes)?;
+    Ok(())
+}
+
+pub(crate) fn serve() -> Result<()> {
+    use std::io::{self, BufRead, Read, Write};
+    let mut input = io::stdin().lock();
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    let mut speech = None;
+    let mut buffer = Vec::new();
+    while !input.fill_buf()?.is_empty() {
+        let mut size = [0; 4];
+        input.read_exact(&mut size)?;
+        let size = u32::from_le_bytes(size) as usize;
+        ensure!(
+            (1..=MAX_HEADER).contains(&size),
+            "Invalid speech request size"
+        );
+        buffer.resize(size, 0);
+        input.read_exact(&mut buffer)?;
+        let (id, result) = match serde_json::from_slice::<SpeechRequest>(&buffer)? {
+            SpeechRequest::Load {
+                id,
+                bytes: 0,
+                config,
+            } if speech.is_none() => (
+                id,
+                Speech::load(config).map(|loaded| {
+                    speech = Some(loaded);
+                    None
+                }),
+            ),
+            SpeechRequest::Speak { id, bytes: 0, text } => {
+                let worker = speech.as_mut().context("Voice not loaded")?;
+                (id, worker.speak(&text).map(Some))
+            }
+            _ => bail!("Invalid speech request"),
+        };
+        let header = match result {
+            Ok(None) => json!({"id": id, "op": "ready", "bytes": 0}),
+            Ok(Some((rate, samples))) => {
+                ensure!(
+                    (1..=MAX_AUDIO / 2).contains(&samples.len()),
+                    "Invalid speech length"
+                );
+                send(
+                    &mut output,
+                    json!({"id": id, "op": "audio", "bytes": samples.len()*2, "sample_rate":rate}),
+                )?;
+                for sample in samples {
+                    output.write_all(&super::audio::pcm(sample).to_le_bytes())?;
+                }
+                json!({"id": id, "op": "done", "bytes": 0})
+            }
+            Err(error) => {
+                let mut message = error.to_string();
+                message.truncate(message.floor_char_boundary(512));
+                json!({"id": id, "op":"error", "bytes": 0, "message":message})
+            }
+        };
+        send(&mut output, header)?;
+        output.flush()?;
+    }
     Ok(())
 }
 
@@ -179,40 +265,18 @@ enum Response {
 
 impl Worker {
     pub(crate) async fn launch(config: &WorkerConfig, cancel: &CancellationToken) -> Result<Self> {
-        let (runtime, cmd) = match config {
-            WorkerConfig::Rvc { runtime, .. } => {
-                // Keep the worker paired with its smoke-tested dependencies even
-                // when the desktop has been updated but the user deferred voice.
-                let mut cmd = Command::new(interpreter(runtime, "python/bin/python3.12"));
-                cmd.args(["-I", "-u"]).arg(runtime.join("worker.py"));
-                (runtime, cmd)
-            }
-            WorkerConfig::Supertonic { runtime, .. } => {
-                let mut cmd = Command::new(interpreter(runtime, "python/bin/python3.11"));
-                cmd.args(["-I", "-u", "-c", SPEECH_WORKER]);
-                (runtime, cmd)
-            }
-        };
-        Self::launch_process(cmd, runtime, config.load()?, cancel).await
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(SPEECH_ARG);
+        Self::launch_process(cmd, config.models(), json!({"config": config}), cancel).await
     }
 
     pub(super) async fn launch_dictation(
-        runtime: &Path,
-        models: Option<&Path>,
+        models: &Path,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        let fields = if let Some(models) = models {
-            json!({"assets": {
-                "encoder": serde_json::to_value(models.join("encoder.onnx"))?,
-                "decoder": serde_json::to_value(models.join("decoder_joint.onnx"))?,
-                "tokenizer": serde_json::to_value(models.join("tokenizer.model"))?,
-            }})
-        } else {
-            json!({})
-        };
-        let mut cmd = Command::new(interpreter(runtime, "python/bin/python3.11"));
-        cmd.args(["-I", "-u"]).arg(runtime.join("dictation.py"));
-        Self::launch_process(cmd, runtime, fields, cancel).await
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(super::dictation::WORKER_ARG);
+        Self::launch_process(cmd, models, json!({}), cancel).await
     }
 
     async fn launch_process(
@@ -226,11 +290,6 @@ impl Worker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .env("HF_HUB_OFFLINE", "1")
-            .env("TRANSFORMERS_OFFLINE", "1")
-            .env("HF_HUB_DISABLE_TELEMETRY", "1")
-            .env("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "1")
-            .env_remove("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
@@ -499,20 +558,6 @@ async fn read_response(output: &mut (impl AsyncRead + Unpin)) -> Result<(u64, Re
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn supertonic_load_uses_only_its_own_model_directory() -> Result<()> {
-        let models = std::env::temp_dir().join("Kohami Voice").join("models");
-        let config = WorkerConfig::Supertonic {
-            runtime: PathBuf::new(),
-            models: models.clone(),
-        };
-        assert_eq!(
-            config.load()?,
-            json!({"backend": "supertonic", "supertonic_dir": models})
-        );
-        Ok(())
-    }
 
     #[tokio::test]
     async fn rejects_audio_without_rate_before_reading_payload() {

@@ -249,7 +249,7 @@ impl Kohami {
             ),
             Pack::Rvc => (
                 "Install RVC voice support?",
-                "Microsoft Aria receives spoken text. RVC conversion runs on this device.",
+                "Supertonic reads replies in your custom voice. Speech stays on this device.",
             ),
         };
         let Some(service) = self.speech.service.as_ref() else {
@@ -264,13 +264,8 @@ impl Kohami {
         match service.offer(pack) {
             Ok(offer) => {
                 let source = match pack {
-                    Pack::Supertonic => "Model: Supertone’s Supertonic 3 (Open RAIL-M).".to_owned(),
-                    Pack::Rvc => offer
-                        .sources
-                        .iter()
-                        .map(|s| format!("{} ({})", s.url, s.license))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
+                    Pack::Supertonic => "Supertonic 3 (Open RAIL-M).",
+                    Pack::Rvc => "Supertonic 3 (Open RAIL-M), ContentVec and RMVPE (MIT).",
                 };
                 (
                     name,
@@ -333,10 +328,7 @@ impl Kohami {
                         .install
                         .take()
                         .is_some_and(|(_, token, _)| token.is_cancelled());
-                    if pack == Pack::Supertonic {
-                        // The shared runtime may have installed even if the model failed.
-                        s.speech.dictation_offer.take();
-                        if let Some(setup) = s.onboarding.as_mut() {
+                    if pack == Pack::Supertonic && let Some(setup) = s.onboarding.as_mut() {
                             if !matches!(result, Ok(Ok(()))) {
                                 setup.voice_offer = s.speech.local_voice_offer();
                                 if !cancelled {
@@ -347,7 +339,6 @@ impl Kohami {
                             }
                             cx.notify();
                             return;
-                        }
                     }
                     match result {
                         Ok(Ok(())) => s.show_toast(

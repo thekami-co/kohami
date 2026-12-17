@@ -6,18 +6,14 @@ use super::*;
 
 const RECEIPT: &str = "installed.json";
 
-// One atomic pointer swap covers both users of the shared runtime. RVC models
-// and its multi-GB runtime can independently refer to different versions.
+// One atomic pointer swap activates all verified models together.
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Installed {
-    runtimes: BTreeMap<String, InstalledRuntime>,
+    // Preserve previous desktop versions' pointers for rollback, never execute them.
+    #[serde(default)]
+    runtimes: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
     models: BTreeMap<String, InstalledModels>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct InstalledRuntime {
-    version: String,
-    fingerprint: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -43,11 +39,6 @@ impl Installed {
         }
     }
 
-    pub(super) fn runtime(&self, root: &Path, key: &str) -> Result<PathBuf> {
-        let version = self.runtimes.get(key).map(|r| r.version.as_str());
-        Ok(installed_version(root, key, version)?.join("runtime"))
-    }
-
     fn models_dir(&self, root: &Path, key: &str) -> Result<PathBuf> {
         let version = self.models.get(key).map(|m| m.version.as_str());
         Ok(installed_version(root, key, version)?.join("models"))
@@ -57,16 +48,27 @@ impl Installed {
         let models = self.models_dir(root, key)?;
         // A newer desktop's pins are for updates, not for deciding whether a
         // previously tested and installed model is still usable.
-        let complete = if let Some(record) = self.models.get(key) {
-            !record.files.is_empty()
-                && record.files.iter().all(|(name, pin)| {
-                    archive::safe_relative(name) && has_size(&models.join(name), pin.bytes)
-                })
+        let complete = if key == DICTATION {
+            // Old ONNX receipts can be complete but cannot run in the GGUF worker.
+            complete_models(&models, &dictation_sources()?)
+        } else if let Some(record) = self.models.get(key) {
+            // Check only the names this worker consumes, never arbitrary receipt paths.
+            let required: &[&str] = match key {
+                SUPERTONIC => &SUPERTONIC_FILES,
+                RVC => &RVC_FILES,
+                _ => bail!("Unknown voice model pack."),
+            };
+            required.iter().all(|name| {
+                record
+                    .files
+                    .get(Path::new(name))
+                    .is_some_and(|pin| pin.bytes > 0 && has_size(&models.join(name), pin.bytes))
+            })
         } else {
             match key {
-                DICTATION => complete_models(&models, &dictation_sources()?),
                 SUPERTONIC => complete_models(&models, &supertonic_sources()?),
-                _ => models.is_dir(),
+                RVC => complete_models(&models, &rvc_sources()?),
+                _ => bail!("Unknown voice model pack."),
             }
         };
         ensure!(
@@ -74,17 +76,6 @@ impl Installed {
             "Some voice model files are missing or incomplete. Reinstall voice in Settings."
         );
         Ok(models)
-    }
-
-    pub(super) fn set_runtime(&mut self, key: &str, dir: &Path, fingerprint: String) -> Result<()> {
-        self.runtimes.insert(
-            key.into(),
-            InstalledRuntime {
-                version: version_name(dir)?,
-                fingerprint,
-            },
-        );
-        Ok(())
     }
 
     pub(super) fn set_models(
@@ -184,106 +175,44 @@ pub(super) enum Target {
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) installed: Installed,
-    pub(super) runtimes: Vec<(&'static str, Runtime)>,
     pub(super) models: Vec<(&'static str, Vec<ModelAsset>)>,
-    pub(super) rvc: Option<Backend>,
+    pub(super) rvc: bool,
     pub(super) dictation: bool,
     pub(super) supertonic: bool,
 }
 
 impl Plan {
     pub(super) fn prepare(root: &Path, target: Target, cancel: &CancellationToken) -> Result<Self> {
-        let catalog = serde_json::from_str(ASSETS).context("Invalid embedded voice catalog")?;
-        let release = crate::updates::release_source();
-        Self::resolve(root, target, catalog, release, cancel)
-    }
-
-    fn resolve(
-        root: &Path,
-        target: Target,
-        catalog: Manifest,
-        release: Option<(&str, &str)>,
-        cancel: &CancellationToken,
-    ) -> Result<Self> {
         let update = target == Target::Update;
-        if update && catalog.shared_runtimes.is_empty() && catalog.runtime_packs.is_empty() {
-            return Ok(Self::default());
-        }
         let mut plan = Self {
             installed: Installed::load(root)?,
             ..Self::default()
         };
         let selected = |key: &str| {
-            update && (plan.installed.models.contains_key(key) || root.join(key).is_file())
+            update
+                && (plan.installed.models.contains_key(key)
+                    || plan.installed.runtimes.contains_key(key)
+                    || root.join(key).is_file())
         };
         let dictation = target == Target::Dictation || selected(DICTATION);
-        let supertonic = target == Target::Speech(Pack::Supertonic) || selected(SUPERTONIC);
-        let backend = if target == Target::Speech(Pack::Rvc) {
-            Some(Backend::detect()?)
-        } else if selected(Backend::Nvidia.install_key()) || selected(Backend::Amd.install_key()) {
-            Backend::detect().ok().filter(|b| selected(b.install_key()))
-        } else {
-            None
-        };
-        if dictation || supertonic {
-            let mut shared_changed = false;
-            if update || shared_runtime(root, &plan.installed).is_err() {
-                let runtime = catalog
-                    .shared_runtimes
-                    .into_iter()
-                    .find(Runtime::native)
-                    .context(
-                        "Voice isn’t available in this build. Install the latest Kohami release.",
-                    )?;
-                shared_changed = plan.runtime(SHARED, runtime, None, update, release)?;
-            }
-            if dictation {
-                plan.dictation =
-                    plan.models(root, DICTATION, dictation_sources()?, update, cancel)?
-                        || shared_changed;
-            }
-            if supertonic {
-                plan.supertonic =
-                    plan.models(root, SUPERTONIC, supertonic_sources()?, update, cancel)?
-                        || shared_changed;
-            }
+        let rvc = target == Target::Speech(Pack::Rvc)
+            || selected(RVC)
+            || selected("rvc-amd")
+            || selected("rvc-nvidia");
+        let supertonic = rvc || target == Target::Speech(Pack::Supertonic) || selected(SUPERTONIC);
+        if dictation {
+            plan.dictation = plan.models(root, DICTATION, dictation_sources()?, update, cancel)?;
         }
-        if let Some(backend) = backend {
-            let key = backend.install_key();
-            let record = catalog
-                .runtime_packs
-                .into_iter()
-                .find(|r| r.pack == Pack::Rvc && r.backend == backend && r.runtime.native())
-                .context("No verified RVC runtime is available for this GPU and platform.")?;
-            let changed = plan.runtime(key, record.runtime, Some(backend), update, release)?;
-            if plan.models(root, key, catalog.assets, update, cancel)? || changed {
-                plan.rvc = Some(backend);
-            }
+        if supertonic {
+            // A direct repair replaces its own files, not an intact shared dependency.
+            let reuse = update || (rvc && plan.installed.models.contains_key(SUPERTONIC));
+            plan.supertonic =
+                plan.models(root, SUPERTONIC, supertonic_sources()?, reuse, cancel)?;
+        }
+        if rvc {
+            plan.rvc = plan.models(root, RVC, rvc_sources()?, update, cancel)? || plan.supertonic;
         }
         Ok(plan)
-    }
-
-    fn runtime(
-        &mut self,
-        key: &'static str,
-        runtime: Runtime,
-        backend: Option<Backend>,
-        update: bool,
-        release: Option<(&str, &str)>,
-    ) -> Result<bool> {
-        let (repo, tag) = release.context("Missing voice release information.")?;
-        runtime.validate(backend, repo, tag)?;
-        if update
-            && self
-                .installed
-                .runtimes
-                .get(key)
-                .is_some_and(|installed| installed.fingerprint == runtime.fingerprint)
-        {
-            return Ok(false);
-        }
-        self.runtimes.push((key, runtime));
-        Ok(true)
     }
 
     fn models(
@@ -291,12 +220,16 @@ impl Plan {
         root: &Path,
         key: &'static str,
         mut files: Vec<ModelAsset>,
-        update: bool,
+        reuse: bool,
         cancel: &CancellationToken,
     ) -> Result<bool> {
-        let previous = update
-            .then(|| self.installed.models_dir(root, key))
-            .transpose()?;
+        // A dependency may be new, or its previous version may have been removed.
+        // Either way there's nothing to reuse; stage a complete replacement.
+        let previous = if reuse {
+            self.installed.models_dir(root, key).ok()
+        } else {
+            None
+        };
         let record = self.installed.models.get(key);
         for file in &mut files {
             file.validate()?;
@@ -334,43 +267,25 @@ impl Plan {
     }
 
     pub(super) fn bytes(&self) -> u64 {
-        let archives = self.runtimes.iter().flat_map(|(_, r)| &r.parts);
-        let models = self.models.iter().flat_map(|(_, files)| {
-            files
-                .iter()
-                .filter(|f| f.reuse.is_none())
-                .map(|f| &f.source)
-        });
-        archives.chain(models).map(|s| s.bytes).sum()
+        self.models
+            .iter()
+            .flat_map(|(_, files)| files)
+            .filter(|file| file.reuse.is_none())
+            .map(|file| file.source.bytes)
+            .sum()
     }
 
     pub(super) fn offer(self) -> InstallOffer {
         let download_bytes = self.bytes();
-        let archives = self
-            .runtimes
-            .iter()
-            .map(|(_, r)| r.unpacked_bytes)
-            .sum::<u64>();
         let models = self
             .models
             .iter()
             .flat_map(|(_, files)| files)
-            .map(|f| f.source.bytes)
+            .map(|file| file.source.bytes)
             .sum::<u64>();
-        let sources = self
-            .runtimes
-            .into_iter()
-            .flat_map(|(_, r)| r.parts)
-            .chain(
-                self.models
-                    .into_iter()
-                    .flat_map(|(_, files)| files.into_iter().map(|f| f.source)),
-            )
-            .collect();
         InstallOffer {
             download_bytes,
-            disk_bytes: download_bytes + archives + models,
-            sources,
+            disk_bytes: download_bytes + models,
         }
     }
 }
@@ -388,69 +303,143 @@ mod tests {
                 revision,
                 bytes: data.len() as u64,
                 sha256: format!("{:x}", Sha256::digest(data)),
-                license: "test".into(),
             },
             reuse: None,
         }
     }
 
-    #[test]
-    fn changed_runtime_is_counted_once_and_desktop_rebuild_is_free() -> Result<()> {
-        let profile = tempfile::tempdir()?;
-        let root = profile.path();
-        let version = root.join("versions/active");
-        std::fs::create_dir_all(version.join("runtime"))?;
-        let mut installed = Installed::default();
-        installed.set_runtime(SHARED, &version, "a".repeat(64))?;
-        for (key, files) in [
-            (SUPERTONIC, supertonic_sources()?),
-            (DICTATION, dictation_sources()?),
-        ] {
-            for asset in &files {
-                let path = version.join("models").join(&asset.path);
-                std::fs::create_dir_all(path.parent().unwrap())?;
-                std::fs::File::create(path)?.set_len(asset.source.bytes)?;
-            }
-            installed.set_models(key, &version, files)?;
+    fn stage_models(
+        root: &Path,
+        installed: &mut Installed,
+        key: &str,
+        files: Vec<ModelAsset>,
+    ) -> Result<()> {
+        let version = root.join("versions").join(key);
+        for asset in &files {
+            let path = version.join("models").join(&asset.path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::File::create(path)?.set_len(asset.source.bytes)?;
         }
+        installed.set_models(key, &version, files)
+    }
+
+    #[test]
+    fn rvc_shares_supertonic_and_repairs_a_missing_base_version() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let root = profile.path().join("voice");
+        let reopen = || Voice::new(profile.path().to_owned());
+        let both = reopen().offer(Pack::Rvc)?.download_bytes;
+        let base = reopen().offer(Pack::Supertonic)?.download_bytes;
+        let assets = rvc_sources()?.iter().map(|a| a.source.bytes).sum::<u64>();
+        assert_eq!(both, base + assets);
+
         let cancel = CancellationToken::new();
-        installed.publish(root, vec![], &cancel)?;
-        let check = |fingerprint| {
-            let os = std::env::consts::OS;
-            let arch = std::env::consts::ARCH;
-            let runtime = Runtime {
-                os: os.into(),
-                arch: arch.into(),
-                fingerprint,
-                unpacked_bytes: 100,
-                parts: vec![Source {
-                    url: format!(
-                        "https://github.com/team/app/releases/download/v2.0.0/kohami-voice-shared-{os}-{arch}.zip"
-                    ),
-                    revision: "b".repeat(40),
-                    bytes: 20,
-                    sha256: "c".repeat(64),
-                    license: "test".into(),
-                }],
-            };
-            let manifest = Manifest {
-                runtime_packs: vec![],
-                shared_runtimes: vec![runtime],
-                assets: vec![],
-            };
-            Plan::resolve(
-                root,
-                Target::Update,
-                manifest,
-                Some(("team/app", "v2.0.0")),
-                &cancel,
-            )
-        };
-        assert_eq!(check("a".repeat(64))?.bytes(), 0);
-        let plan = check("d".repeat(64))?;
-        assert_eq!(plan.bytes(), 20);
-        assert!(plan.dictation && plan.supertonic);
-        assert!(plan.models.is_empty());
+        let mut installed = Installed::default();
+        stage_models(&root, &mut installed, SUPERTONIC, supertonic_sources()?)?;
+        installed.publish(&root, vec![], &cancel)?;
+        assert!(reopen().ready(Pack::Supertonic));
+        assert!(!reopen().ready(Pack::Rvc));
+        assert_eq!(reopen().offer(Pack::Rvc)?.download_bytes, assets);
+        assert_eq!(reopen().update_offer()?, None);
+
+        let mut installed = Installed::load(&root)?;
+        stage_models(&root, &mut installed, RVC, rvc_sources()?)?;
+        installed.publish(&root, vec![], &cancel)?;
+        assert!(reopen().ready(Pack::Rvc));
+        assert_eq!(reopen().update_offer()?, None);
+        std::fs::remove_dir_all(root.join("versions").join(SUPERTONIC))?;
+        assert!(!reopen().ready(Pack::Rvc));
+        let plan = Plan::prepare(&root, Target::Update, &cancel)?;
+        assert!(plan.rvc && plan.supertonic);
+        assert_eq!(plan.bytes(), base);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_speech_update_reuses_the_voice_style_and_never_adds_rvc() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let root = profile.path().join("voice");
+        let cancel = CancellationToken::new();
+        let mut installed = Installed::default();
+        let mut previous = supertonic_sources()?;
+        let mut changed = 0;
+        for (file, size) in [
+            ("onnx/vector_estimator.onnx", 256_534_781),
+            ("onnx/vocoder.onnx", 101_424_195),
+        ] {
+            let asset = previous
+                .iter_mut()
+                .find(|a| a.path == Path::new(file))
+                .unwrap();
+            changed += asset.source.bytes;
+            asset.source.bytes = size;
+            asset.source.sha256 = "a".repeat(64);
+        }
+        stage_models(&root, &mut installed, SUPERTONIC, previous)?;
+        installed.publish(&root, vec![], &cancel)?;
+        let voice = Voice::new(profile.path().to_owned());
+        assert!(voice.ready(Pack::Supertonic));
+        assert!(!voice.ready(Pack::Rvc));
+        assert!(voice.offer(Pack::Supertonic)?.download_bytes < 150_000_000);
+        let plan = Plan::prepare(&root, Target::Update, &cancel)?;
+        assert!(plan.supertonic && !plan.rvc && !plan.dictation);
+        assert_eq!(plan.bytes(), changed);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_rvc_updates_once_and_preserves_previous_pointers() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let root = profile.path().join("voice");
+        let cancel = CancellationToken::new();
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("rvc-amd"), "old-amd\n")?;
+        let reopen = || Voice::new(profile.path().to_owned());
+        let both = reopen().offer(Pack::Rvc)?.download_bytes;
+        assert_eq!(reopen().update_offer()?, Some(both));
+        std::fs::remove_file(root.join("rvc-amd"))?;
+        let mut installed = Installed::default();
+        let old = serde_json::json!({"version": "old-nvidia", "fingerprint": "old"});
+        installed.runtimes.insert("rvc-nvidia".into(), old.clone());
+        stage_models(
+            &root,
+            &mut installed,
+            "rvc-nvidia",
+            vec![asset("rmvpe.pt", b"old")],
+        )?;
+        installed.publish(&root, vec![], &cancel)?;
+        assert!(!reopen().ready(Pack::Rvc));
+        let mut plan = Plan::prepare(&root, Target::Update, &cancel)?;
+        assert_eq!(plan.bytes(), both);
+        for (key, files) in plan.models {
+            stage_models(&root, &mut plan.installed, key, files)?;
+        }
+        plan.installed.publish(&root, vec![], &cancel)?;
+        assert!(reopen().ready(Pack::Rvc));
+        assert_eq!(reopen().update_offer()?, None);
+        let installed = Installed::load(&root)?;
+        assert_eq!(installed.runtimes["rvc-nvidia"], old);
+        let previous = installed.models_dir(&root, "rvc-nvidia")?;
+        assert!(previous.join("rmvpe.pt").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn onnx_installation_gets_a_model_only_update() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let root = profile.path().join("voice");
+        let version = root.join("versions/old");
+        std::fs::create_dir_all(version.join("models"))?;
+        std::fs::write(version.join("models/encoder.onnx"), b"old")?;
+        let mut installed = Installed::default();
+        installed.set_models(DICTATION, &version, vec![asset("encoder.onnx", b"old")])?;
+        let cancel = CancellationToken::new();
+        installed.publish(&root, vec![], &cancel)?;
+        let voice = Voice::new(profile.path().to_owned());
+        assert!(!voice.dictation_ready());
+        let offer = voice.dictation_offer()?;
+        assert!(offer.download_bytes < 600_000_000);
+        assert_eq!(voice.update_offer()?, Some(offer.download_bytes));
         Ok(())
     }
 
@@ -458,7 +447,7 @@ mod tests {
     fn model_only_update_reuses_unchanged_files_even_without_a_download_cache() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let root = profile.path();
-        let key = Backend::Amd.install_key();
+        let key = RVC;
         let version = root.join("versions/original");
         let models = version.join("models");
         std::fs::create_dir_all(&models)?;
@@ -492,34 +481,32 @@ mod tests {
         let versions = root.join("versions");
         let original = versions.join("old");
         std::fs::create_dir_all(original.join("models"))?;
-        std::fs::create_dir_all(original.join("runtime"))?;
         std::fs::write(original.join("models/data"), b"old")?;
         let cancel = CancellationToken::new();
         let mut installed = Installed::default();
-        installed.set_runtime(SHARED, &original, "a".repeat(64))?;
-        installed.set_models(SUPERTONIC, &original, vec![asset("data", b"old")])?;
+        for key in [SUPERTONIC, RVC] {
+            installed.set_models(key, &original, vec![asset("data", b"old")])?;
+        }
         installed.publish(root, vec![], &cancel)?;
 
         let mut replacement = Installed::load(root)?;
-        let runtime = tempfile::tempdir_in(&versions)?;
+        let assets = tempfile::tempdir_in(&versions)?;
         let models = tempfile::tempdir_in(&versions)?;
-        replacement.set_runtime(SHARED, runtime.path(), "b".repeat(64))?;
+        replacement.set_models(RVC, assets.path(), vec![asset("data", b"newer")])?;
         replacement.set_models(SUPERTONIC, models.path(), vec![asset("data", b"newer")])?;
         cancel.cancel();
         assert!(
             replacement
-                .publish(root, vec![runtime, models], &cancel)
+                .publish(root, vec![assets, models], &cancel)
                 .is_err()
         );
         let current = Installed::load(root)?;
-        assert_eq!(
-            current.runtime(root, SHARED)?,
-            original.canonicalize()?.join("runtime")
-        );
-        assert_eq!(
-            std::fs::read(current.models(root, SUPERTONIC)?.join("data"))?,
-            b"old"
-        );
+        for key in [SUPERTONIC, RVC] {
+            assert_eq!(
+                std::fs::read(current.models_dir(root, key)?.join("data"))?,
+                b"old"
+            );
+        }
         Ok(())
     }
 }

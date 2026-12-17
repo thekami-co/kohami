@@ -92,11 +92,18 @@ impl Kohami {
             skill: view.skill.clone(),
             catalog: self.catalog.clone(),
             folder: view.folder.clone(),
-            search: settings.web_search_enabled.then(|| chat::SearchPermission {
+            search: chat::SearchPermission {
                 provider: self.provider(),
+                mode: if !settings.web_search_enabled {
+                    chat::SearchMode::ExplicitOnly
+                } else if settings.search_always_allow {
+                    chat::SearchMode::AlwaysAllow
+                } else {
+                    chat::SearchMode::Review
+                },
                 key: self.brave_key.clone(),
                 enabled: self.web_epoch.clone(),
-            }),
+            },
             memory: settings.memory_enabled.then(|| self.memory_epoch.clone()),
             cancel: cancel.clone(),
             speech,
@@ -319,14 +326,13 @@ impl Kohami {
     }
 
     pub(super) fn provider(&self) -> Provider {
-        if self
-            .settings
+        self.settings
             .as_ref()
-            .is_some_and(|s| s.search_provider == "brave")
-        {
-            Provider::Brave
-        } else {
-            Provider::You
-        }
+            .and_then(|s| {
+                Provider::ALL
+                    .into_iter()
+                    .find(|p| p.id() == s.search_provider)
+            })
+            .unwrap_or_default()
     }
 }

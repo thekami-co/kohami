@@ -179,7 +179,6 @@ impl Kohami {
                     progress.received / 1_000_000,
                     progress.total.div_ceil(1_000_000)
                 ),
-                InstallStage::Extracting => "Preparing voice files…".into(),
                 InstallStage::Loading => "Checking voice support…".into(),
                 InstallStage::Installed => "Finishing installation…".into(),
             }
@@ -213,7 +212,7 @@ impl Kohami {
                     } else if supertonic {
                         "Read replies aloud using Supertonic 3 on your CPU."
                     } else {
-                        "Install the files needed to use an RVC voice on your GPU."
+                        "Use your custom voice offline. No dedicated GPU needed."
                     }
                     .into(),
                     Button::new(if supertonic {
@@ -258,7 +257,7 @@ impl Kohami {
         let details = if saved.is_some() && selected.is_none() {
             "The selected voice is unavailable. Restore its files or choose another voice."
         } else if saved.is_some() {
-            "Microsoft Aria receives spoken text. RVC converts it on this device."
+            "Supertonic and RVC run on this device."
         } else {
             "Supertonic 3 runs on this device. You can choose a custom RVC voice instead."
         };
@@ -365,11 +364,7 @@ impl Kohami {
                     .child(crate::ui::render::setting(
                         p,
                         "Speak replies",
-                        if saved.is_some() {
-                            "Automatically send completed replies to Microsoft Aria to read aloud. Calls always speak."
-                        } else {
-                            "Automatically read completed replies aloud on this device. Calls always speak."
-                        },
+                        "Automatically read completed replies aloud on this device. Calls always speak.",
                         Button::new("speak-replies")
                             .ghost()
                             .small()

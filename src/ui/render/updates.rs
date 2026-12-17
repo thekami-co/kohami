@@ -53,7 +53,6 @@ fn progress_text(progress: InstallProgress) -> String {
             download_size(progress.received),
             download_size(progress.total),
         ),
-        InstallStage::Extracting => "Preparing voice files…".into(),
         InstallStage::Loading => "Checking voice support…".into(),
         InstallStage::Installed => "Finishing update…".into(),
     }

@@ -266,13 +266,18 @@ impl Kohami {
             .p_3()
             .border_color(p.attention.opacity(0.56));
         let (yes, no) = match &pending.detail {
-            chat::Decision::Search { provider, .. } => {
+            chat::Decision::Search { provider, query } => {
+                let details = if query.trim().is_empty() {
+                    format!(
+                        "Enter what to search for. Only this query is sent to {}.",
+                        provider.label()
+                    )
+                } else {
+                    format!("Only the query below is sent to {}.", provider.label())
+                };
                 content = content
                     .child(caption("Review web search", p))
-                    .child(sub(
-                        format!("Only the query below is sent to {}.", provider.label()),
-                        p,
-                    ))
+                    .child(sub(details, p))
                     .child(Textarea::new(&self.decision_input).aria_label("Search query"));
                 ("Search", "Continue without search")
             }

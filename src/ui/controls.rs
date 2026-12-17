@@ -244,14 +244,14 @@ impl Kohami {
     }
     pub(super) fn select_provider(
         &mut self,
-        provider: &'static str,
+        provider: Provider,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.revoke_web();
         self.save_settings(
             move |s| {
-                s.search_provider = provider.into();
+                s.search_provider = provider.id().into();
                 s.web_search_enabled = false;
             },
             window,
@@ -842,12 +842,10 @@ impl Kohami {
     }
 
     pub(super) fn decide(&mut self, approve: bool, cx: &mut Context<Self>) {
-        let Some(p) = self
-            .active
-            .as_mut()
-            .filter(|a| a.page == self.page)
-            .and_then(|a| a.approval.take())
-        else {
+        let Some(active) = self.active.as_mut().filter(|a| a.page == self.page) else {
+            return;
+        };
+        let Some(p) = active.approval.take() else {
             return;
         };
         let answer = if !approve {
@@ -860,7 +858,15 @@ impl Kohami {
                     ..
                 }
         ) {
-            chat::Reply::Edit(self.decision_input.read(cx).value().trim().to_owned())
+            let value = self.decision_input.read(cx).value().trim().to_owned();
+            if matches!(p.detail, chat::Decision::Search { .. })
+                && let Err(error) = crate::tools::search::validate_query(&value)
+            {
+                active.approval = Some(p);
+                self.show_toast(ToastKind::Error, error.to_string(), cx);
+                return;
+            }
+            chat::Reply::Edit(value)
         } else {
             chat::Reply::Approve
         };

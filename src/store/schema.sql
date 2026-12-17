@@ -18,7 +18,7 @@ CREATE TABLE settings (
     last_page_id INTEGER REFERENCES pages(id) ON DELETE SET NULL,
     memory_enabled INTEGER NOT NULL DEFAULT 1,
     web_search_enabled INTEGER NOT NULL DEFAULT 0,
-    search_provider TEXT NOT NULL DEFAULT 'you',
+    search_provider TEXT NOT NULL DEFAULT 'parallel',
     speak_replies INTEGER NOT NULL DEFAULT 0,
     rvc_enabled INTEGER NOT NULL DEFAULT 0,
     rvc_model TEXT,

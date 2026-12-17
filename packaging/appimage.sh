@@ -16,5 +16,8 @@ chmod +x "$work/linuxdeploy"
 # Package without FUSE on the runner. Cargo already stripped the executable.
 export APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1
 export LDAI_OUTPUT="$PWD/dist/Kohami.AppImage" LDAI_RUNTIME_FILE="$work/runtime"
+cp assets/brand/kohami-app-icon.svg "$work/kohami.svg"
+install -Dm644 vendor/vc-convert/LICENSE "$work/AppDir/usr/share/licenses/kohami/vc-convert.txt"
+install -Dm644 voice/vocal-model.LICENSE "$work/AppDir/usr/share/licenses/kohami/vocal-model.txt"
 "$work/linuxdeploy" --appdir "$work/AppDir" --executable target/release/kohami \
-  --desktop-file packaging/app.kohami.Kohami.desktop --icon-file packaging/kohami.svg --output appimage
+  --desktop-file packaging/app.kohami.Kohami.desktop --icon-file "$work/kohami.svg" --output appimage

@@ -15,10 +15,6 @@ use tokio_util::sync::CancellationToken;
 const TAG: Option<&str> = option_env!("KOHAMI_RELEASE_TAG");
 const REPO: Option<&str> = option_env!("KOHAMI_RELEASE_REPO");
 
-pub(crate) fn release_source() -> Option<(&'static str, &'static str)> {
-    Some((REPO?, TAG?))
-}
-
 pub const VERSION: &str = match TAG {
     Some(tag) => tag,
     None => env!("CARGO_PKG_VERSION"),

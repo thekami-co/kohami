@@ -93,7 +93,7 @@ const SKILL_SPECS: &[Spec] = &[tool!(
 const WEB_SPECS: &[Spec] = &[tool!(
     web_search,
     WebSearch,
-    "Propose a standalone web search query for the user to review. The selected provider receives only the approved query.",
+    "Search the web with a standalone query. Only the query is sent to the selected provider. Do not include private data or secrets.",
     query
 )];
 const MEMORY_SPECS: &[Spec] = &[

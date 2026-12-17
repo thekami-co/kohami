@@ -26,9 +26,16 @@
 ## What you can do
 
 - **Chat locally.** Ask questions, brainstorm, or pick up an earlier conversation. Kohami saves your chat history on this device.
-- **Talk instead of typing.** With the optional voice downloads, dictate a message, listen to a reply, or start a voice call.
+- **Search the web without an API key.** Ask naturally, such as “Can you verify that against an official source?” Your local model drafts a query for you to review. You can enable model-suggested searches or skip query review in Settings → Web search.
+- **Talk instead of typing.** Download voice input (549 MB) or spoken replies (145 MB) in Settings. Install both for calls. Both work offline without Python, a dedicated GPU, or a custom voice.
 - **Make your assistant yours.** Give it a name, add a picture, and tell it how to respond.
 
 Kohami is still in early development. We’re working on more fun stuff
+
+Voice input uses [NVIDIA Parakeet TDT 0.6B V3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), [converted to GGUF and quantized to Q5_K_M by Handy](https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Spoken replies use [Supertonic 3](https://huggingface.co/supertone-oss-archive/supertonic-3) with [sherpa-onnx INT8 weights](https://huggingface.co/SayedShaun/supertonic-3-sherpa-onnx-int8) for the vector estimator and vocoder (BigScience Open RAIL-M).
+
+**Custom voices:** In Voice & audio, open the RVC model folder. Put each trusted WebUI `.pth` and its optional matching Flat or IVF-Flat `.index` in their own subfolder. Select the voice and install voice support. [Supertonic 3](https://huggingface.co/supertone-oss-archive/supertonic-3) reads replies locally; [ContentVec](https://github.com/shirohata/rvc-embedders-onnx) and [RMVPE](https://huggingface.co/Scicom-intl/rmvpe-onnx) convert the audio on CPU. The first use converts and caches the voice without modifying your files. Older GPU packs need a one-time model update; no Python or GPU runtime download is needed.
 
 Found a bug? [Open a GitHub issue](https://github.com/thekami-co/kohami/issues). For pricing or purchase questions, [ask in TheKami Discord](https://www.thekami.tech/discord).

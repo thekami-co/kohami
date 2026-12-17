@@ -56,78 +56,8 @@ jobs:
           Voice is optional. Choose Install during setup or add it later in Settings. Kohami downloads the files it needs; you don't need to open any of the other assets.
           EOF
 
-  runtime:
-    needs: draft
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-2022]
-        backend: [shared, nvidia, amd]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - if: runner.os == 'Linux' && matrix.backend != 'shared'
-        name: Free space for large GPU wheels
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: '0.13.7'
-          enable-cache: false
-      - if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-      - if: matrix.backend == 'shared'
-        name: Build and smoke-test local voice and dictation
-        shell: bash
-        run: uv run --no-project --python 3.11.18 --managed-python python voice/build_dictation.py --revision "$GITHUB_SHA"
-      - if: matrix.backend != 'shared'
-        name: Build and smoke-test custom voice support
-        shell: bash
-        run: uv run --no-project --python 3.12.14 --managed-python python voice/build_pack.py pack '${{ matrix.backend }}' --revision "$GITHUB_SHA"
-      # Keep multi-gigabyte archives on their own runners. Only the JSON records fan in.
-      - name: Upload this runtime directly to the draft
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view "$RELEASE_TAG" --json isDraft,targetCommitish | jq -e '.isDraft and .targetCommitish == env.GITHUB_SHA'
-          gh release upload "$RELEASE_TAG" dist/voice/*.zip* --clobber
-      - uses: actions/upload-artifact@v7
-        with:
-          name: record-${{ matrix.os }}-${{ matrix.backend }}
-          path: dist/voice/kohami-voice-*.json
-          if-no-files-found: error
-          overwrite: true
-
-  catalog:
-    needs: runtime
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: record-*
-          merge-multiple: true
-          path: metadata
-      - name: Assemble the desktop download catalog
-        run: |
-          python3 voice/build_pack.py catalog --repo "$GH_REPO" --tag "$RELEASE_TAG" \
-            --out voice/assets.json metadata/kohami-voice-*.json
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-catalog
-          path: voice/assets.json
-          if-no-files-found: error
-          overwrite: true
-
   desktop:
-    needs: catalog
+    needs: draft
     strategy:
       fail-fast: false
       matrix:
@@ -139,10 +69,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-catalog
-          path: voice
       - if: runner.os == 'Linux'
         name: Install Linux build libraries
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libvulkan-dev libgl1-mesa-dev
@@ -150,9 +76,9 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Compile Kohami with the release catalog
+      - name: Compile Kohami with native voice support
         env:
-          CARGO_PROFILE_RELEASE_STRIP: symbols
+          TRANSCRIBE_CMAKE_ARGS: -DTRANSCRIBE_X86_CONSERVATIVE=ON
           KOHAMI_RELEASE_REPO: ${{ github.repository }}
           KOHAMI_RELEASE_TAG: ${{ inputs.release_tag }}
         run: cargo build --locked --release --bin kohami
@@ -163,7 +89,7 @@ jobs:
         name: Package Windows per-user installer
         run: |
           New-Item -ItemType Directory -Path dist
-          magick -background none packaging/kohami.svg -define icon:auto-resize=256,128,64,48,32,16 dist/kohami.ico
+          magick -background none assets/brand/kohami-app-icon.svg -define icon:auto-resize=256,128,64,48,32,16 dist/kohami.ico
           $crt = Get-Item "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT" | Select-Object -First 1
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DRedist=$($crt.FullName)" "/DReleaseTag=$env:RELEASE_TAG" packaging/kohami.iss
       - uses: actions/upload-artifact@v7
@@ -184,18 +110,13 @@ jobs:
         with:
           pattern: release-*
           merge-multiple: true
-      - name: Verify uploaded runtime sizes and SHA-256 digests, then publish both downloads
+      - name: Verify sizes and SHA-256 digests, then publish both downloads
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$RELEASE_TAG" --json isDraft,targetCommitish,assets |
-            jq -e --slurpfile catalog assets.json '
-              .isDraft and .targetCommitish == env.GITHUB_SHA and
-              (.assets as $files | all(($catalog[0].runtime_packs[], $catalog[0].shared_runtimes[]) | .parts[];
-                . as $part | any($files[];
-                  .name == ($part.url | split("/") | last) and .state == "uploaded" and
-                  .size == $part.bytes and .digest == ("sha256:" + $part.sha256))))'
-          files=(Kohami-Setup.exe Kohami.AppImage assets.json)
+          gh release view "$RELEASE_TAG" --json isDraft,targetCommitish |
+            jq -e '.isDraft and .targetCommitish == env.GITHUB_SHA'
+          files=(Kohami-Setup.exe Kohami.AppImage)
           gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
           uploaded=$(gh release view "$RELEASE_TAG" --json assets,tagName,isPrerelease)
           for file in "${files[@]}"; do

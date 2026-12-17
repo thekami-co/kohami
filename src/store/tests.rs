@@ -283,6 +283,7 @@ fn settings_reasoning_and_pending_recovery_survive_worker_reopen() -> Result<()>
             .call(|c| {
                 let old = snapshot(c)?;
                 assert!(!old.settings.web_search_enabled);
+                assert_eq!(old.settings.search_provider, "parallel");
                 assert!(!old.settings.speak_replies);
                 assert!(!old.settings.rvc_enabled);
                 assert_eq!(old.settings.rvc_tuning, RvcTuning::default());
@@ -381,19 +382,52 @@ async fn onboarding_does_not_interrupt_preexisting_profiles() -> Result<()> {
     let path = dir.path().join("legacy.sqlite3");
     {
         let (mut c, _) = open_connection(&path)?;
-        update_settings(&mut c, |s| s.name = "Existing agent".into())?;
+        update_settings(&mut c, |s| {
+            s.name = "Existing agent".into();
+            s.web_search_enabled = true;
+        })?;
         c.execute_batch(
             "DROP TABLE pending_onboarding; DROP TABLE rvc_tuning;
-             ALTER TABLE settings DROP COLUMN auto_updates;",
+             ALTER TABLE settings DROP COLUMN auto_updates;
+             ALTER TABLE settings DROP COLUMN search_always_allow;",
         )?;
     }
     let db = Db::open_at(path).await?;
     assert!(!db.needs_onboarding());
     let settings = db.call(snapshot).await?.settings;
     assert_eq!(settings.name, "Existing agent");
+    assert!(settings.web_search_enabled);
+    assert!(!settings.search_always_allow);
     assert!(settings.auto_updates);
     assert_eq!(settings.rvc_tuning, RvcTuning::default());
     Ok(())
+}
+
+#[tokio::test]
+async fn always_allow_search_persists_but_resets_when_disabled_or_provider_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("profile.sqlite3");
+    let db = Db::open_at(&path).await?;
+    db.call(|c| {
+        update_settings(c, |s| {
+            s.web_search_enabled = true;
+            s.search_always_allow = true;
+        })
+    })
+    .await?;
+    drop(db);
+
+    Db::open_at(&path)
+        .await?
+        .call(|c| {
+            assert!(snapshot(c)?.settings.search_always_allow);
+            update_settings(c, |s| s.web_search_enabled = false)?;
+            assert!(!update_settings(c, |s| s.web_search_enabled = true)?.search_always_allow);
+            update_settings(c, |s| s.search_always_allow = true)?;
+            assert!(!update_settings(c, |s| s.search_provider = "you".into())?.search_always_allow);
+            Ok(())
+        })
+        .await
 }
 
 #[tokio::test]

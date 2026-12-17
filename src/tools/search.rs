@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt, sync::Arc, time::Duration};
 
 use anyhow::{Result, ensure};
-use futures::{StreamExt, stream::BoxStream};
+use futures::{Stream, StreamExt, stream::BoxStream};
 use reqwest::{
     Client, RequestBuilder, Response, StatusCode, Url,
     header::{ACCEPT, CONTENT_TYPE, HeaderValue},
@@ -25,8 +25,10 @@ use zeroize::Zeroizing;
 
 use super::clip_utf8;
 
+const PARALLEL_ENDPOINT: &str = "https://mcp.parallel.ai/mcp";
 const YOU_ENDPOINT: &str = "https://api.you.com/mcp/free";
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const PARALLEL_REQUEST_ID: u64 = 1;
 const YOU_TOOL: &str = "you-search";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESULTS: usize = 5;
@@ -40,13 +42,25 @@ const KEYRING_ACCOUNT: &str = "brave-search";
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     #[default]
+    Parallel,
     You,
     Brave,
 }
 
 impl Provider {
+    pub const ALL: [Self; 3] = [Self::Parallel, Self::You, Self::Brave];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Parallel => "parallel",
+            Self::You => "you",
+            Self::Brave => "brave",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
+            Self::Parallel => "Parallel",
             Self::You => "You.com",
             Self::Brave => "Brave Search",
         }
@@ -131,7 +145,7 @@ pub struct SearchClient {
 }
 
 impl SearchClient {
-    /// Constructing the client does not connect to either provider.
+    /// Constructing the client does not connect to a provider.
     pub fn new() -> Result<Self> {
         Ok(Self {
             http: Client::builder()
@@ -145,9 +159,9 @@ impl SearchClient {
         })
     }
 
-    /// Call only with the reviewed provider and exact edited query. Drop the future to cancel it.
+    /// Call only after authorizing the query for this provider. Drop the future to cancel it.
     /// Hits are transient and untrusted; render the title/snippet as text and only link to `url`.
-    pub async fn search_approved(
+    pub async fn search(
         &self,
         provider: Provider,
         query: &str,
@@ -156,6 +170,7 @@ impl SearchClient {
         validate_query(query)?;
         let hits = tokio::time::timeout(TIMEOUT, async {
             match provider {
+                Provider::Parallel => self.parallel(query).await,
                 Provider::You => self.you(query).await,
                 Provider::Brave => {
                     self.brave(
@@ -176,6 +191,34 @@ impl SearchClient {
             provider.label()
         );
         Ok(hits)
+    }
+
+    async fn parallel(&self, query: &str) -> Result<Vec<SearchHit>> {
+        // The public endpoint accepts a stateless tool call without credentials or initialization.
+        let response = send(
+            self.http
+                .post(PARALLEL_ENDPOINT)
+                .header(ACCEPT, "application/json, text/event-stream")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": PARALLEL_REQUEST_ID,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "web_search",
+                        "arguments": { "objective": query, "search_queries": [query] }
+                    }
+                })),
+            Provider::Parallel,
+        )
+        .await?;
+        let reply = match media_type(&response) {
+            Some("application/json") => {
+                parallel_reply(read_json(response).await?)?.ok_or(ProviderFailure::BadResponse)?
+            }
+            Some("text/event-stream") => parallel_sse_reply(response_sse(response)).await?,
+            _ => return Err(ProviderFailure::BadResponse.into()),
+        };
+        Ok(mcp_hits(&reply, &["/results"])?)
     }
 
     async fn you(&self, query: &str) -> Result<Vec<SearchHit>> {
@@ -199,20 +242,7 @@ impl SearchClient {
             })
             .await
             .map_err(you_error)?;
-        if reply.is_error == Some(true) {
-            let limited = reply
-                .content
-                .iter()
-                .filter_map(|content| content.raw.as_text())
-                .any(|content| is_quota_error(&content.text));
-            return Err(if limited {
-                ProviderFailure::Quota
-            } else {
-                ProviderFailure::Rejected
-            }
-            .into());
-        }
-        Ok(you_hits(&reply))
+        Ok(mcp_hits(&reply, &["/results/web", "/results/news"])?)
     }
 
     async fn brave(&self, query: &str, key: &BraveKey) -> Result<Vec<SearchHit>> {
@@ -312,27 +342,13 @@ impl StreamableHttpClient for YouHttp {
                     .get("mcp-session-id")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
-                let media_type = response
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.split(';').next())
-                    .map(str::trim);
-                match media_type {
+                match media_type(&response) {
                     Some("application/json") => {
                         let message = read_json(response).await.map_err(McpError::Client)?;
                         Ok(StreamableHttpPostResponse::Json(message, session))
                     }
                     Some("text/event-stream") => {
-                        let mut remaining = MAX_RESPONSE_BYTES;
-                        let bytes = response.bytes_stream().map(move |chunk| {
-                            let chunk = chunk.map_err(ProviderFailure::transport)?;
-                            remaining = remaining
-                                .checked_sub(chunk.len())
-                                .ok_or(ProviderFailure::TooLarge)?;
-                            Ok::<_, ProviderFailure>(chunk)
-                        });
-                        let stream = SseStream::from_bytes_stream(bytes)
+                        let stream = response_sse(response)
                             .take_until(self.cancellation.clone().cancelled_owned())
                             .boxed();
                         Ok(StreamableHttpPostResponse::Sse(stream, session))
@@ -442,6 +458,66 @@ async fn send(
     Ok(response)
 }
 
+fn media_type(response: &Response) -> Option<&str> {
+    response
+        .headers()
+        .get(CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()
+        .map(str::trim)
+}
+
+fn response_sse(response: Response) -> impl Stream<Item = Result<Sse, SseError>> {
+    let mut remaining = MAX_RESPONSE_BYTES;
+    SseStream::from_bytes_stream(response.bytes_stream().map(move |chunk| {
+        let chunk = chunk.map_err(ProviderFailure::transport)?;
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .ok_or(ProviderFailure::TooLarge)?;
+        Ok::<_, ProviderFailure>(chunk)
+    }))
+}
+
+async fn parallel_sse_reply(
+    events: impl Stream<Item = Result<Sse, SseError>>,
+) -> Result<CallToolResult, ProviderFailure> {
+    let mut events = std::pin::pin!(events);
+    while let Some(event) = events.next().await {
+        let event = event.map_err(|error| match error {
+            SseError::Body(error) => error
+                .downcast_ref::<ProviderFailure>()
+                .copied()
+                .unwrap_or(ProviderFailure::BadResponse),
+            _ => ProviderFailure::BadResponse,
+        })?;
+        if let Some(data) = event.data
+            && let Ok(message) = serde_json::from_str(&data)
+            && let Some(reply) = parallel_reply(message)?
+        {
+            return Ok(reply);
+        }
+    }
+    Err(ProviderFailure::BadResponse)
+}
+
+fn parallel_reply(mut message: Value) -> Result<Option<CallToolResult>, ProviderFailure> {
+    if message["id"].as_u64() != Some(PARALLEL_REQUEST_ID) {
+        return Ok(None);
+    }
+    if let Some(error) = message.get("error") {
+        return Err(mcp_rejection(error["message"].as_str().unwrap_or_default()));
+    }
+    let result = message
+        .get_mut("result")
+        .ok_or(ProviderFailure::BadResponse)?
+        .take();
+    serde_json::from_value(result)
+        .map(Some)
+        .map_err(|_| ProviderFailure::BadResponse)
+}
+
 async fn read_json<T: DeserializeOwned>(
     mut response: Response,
 ) -> std::result::Result<T, ProviderFailure> {
@@ -470,15 +546,18 @@ fn you_error(error: impl std::error::Error + Send + Sync + 'static) -> anyhow::E
         if let Some(rmcp::service::ServiceError::McpError(error)) =
             source.downcast_ref::<rmcp::service::ServiceError>()
         {
-            return if is_quota_error(&error.message) {
-                ProviderFailure::Quota
-            } else {
-                ProviderFailure::Rejected
-            }
-            .into();
+            return mcp_rejection(&error.message).into();
         }
     }
     ProviderFailure::BadResponse.into()
+}
+
+fn mcp_rejection(message: &str) -> ProviderFailure {
+    if is_quota_error(message) {
+        ProviderFailure::Quota
+    } else {
+        ProviderFailure::Rejected
+    }
 }
 
 fn is_quota_error(message: &str) -> bool {
@@ -495,11 +574,22 @@ fn is_quota_error(message: &str) -> bool {
     .any(|phrase| lower.contains(phrase))
 }
 
-fn you_hits(reply: &CallToolResult) -> Vec<SearchHit> {
-    const PATHS: &[&str] = &["/results/web", "/results/news"];
+fn mcp_hits(reply: &CallToolResult, paths: &[&str]) -> Result<Vec<SearchHit>, ProviderFailure> {
+    if reply.is_error == Some(true) {
+        let limited = reply
+            .content
+            .iter()
+            .filter_map(|content| content.raw.as_text())
+            .any(|content| is_quota_error(&content.text));
+        return Err(if limited {
+            ProviderFailure::Quota
+        } else {
+            ProviderFailure::Rejected
+        });
+    }
     let mut hits = Vec::new();
     if let Some(data) = &reply.structured_content {
-        collect_hits(data, PATHS, &mut hits);
+        collect_hits(data, paths, &mut hits);
     }
     if hits.is_empty() {
         for text in reply
@@ -508,14 +598,14 @@ fn you_hits(reply: &CallToolResult) -> Vec<SearchHit> {
             .filter_map(|content| content.raw.as_text())
         {
             if let Ok(data) = serde_json::from_str::<Value>(&text.text) {
-                collect_hits(&data, PATHS, &mut hits);
+                collect_hits(&data, paths, &mut hits);
             }
             if hits.len() == MAX_RESULTS {
                 break;
             }
         }
     }
-    hits
+    Ok(hits)
 }
 
 fn collect_hits(data: &Value, paths: &[&str], hits: &mut Vec<SearchHit>) {
@@ -560,6 +650,7 @@ fn collect_hits(data: &Value, paths: &[&str], hits: &mut Vec<SearchHit>) {
         let snippet = [
             row.get("description").and_then(Value::as_str),
             first_text(row, "/snippets"),
+            first_text(row, "/excerpts"),
             first_text(row, "/contents/highlights"),
         ]
         .into_iter()
@@ -663,8 +754,70 @@ mod tests {
             "isError": false,
         }))?;
         let legacy = CallToolResult::success(vec![rmcp::model::Content::text(payload.to_string())]);
-        assert_eq!(you_hits(&structured), you_hits(&legacy));
-        assert_eq!(you_hits(&legacy)[0].snippet, "Snow tomorrow");
+        let paths = &["/results/web", "/results/news"];
+        let hits = mcp_hits(&legacy, paths)?;
+        assert_eq!(mcp_hits(&structured, paths)?, hits);
+        assert_eq!(hits[0].snippet, "Snow tomorrow");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_reads_matching_sse_result_without_waiting_for_stream_close() -> Result<()> {
+        let payload = json!({"results": [
+            {"title": "Unsafe", "url": "file:///local.txt"},
+            {"title": "Weather", "url": "https://example.com/", "excerpts": ["", "Snow <b>tomorrow</b>"]}
+        ]});
+        let response = json!({
+            "jsonrpc": "2.0", "id": PARALLEL_REQUEST_ID,
+            "result": {"content": [
+                {"type": "text", "text": "Search completed"},
+                {"type": "text", "text": payload.to_string()}
+            ]}
+        });
+        let bytes = format!(
+            ": keepalive\n\nevent: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{}}}}\n\nevent: message\ndata: {response}\n\n"
+        );
+        let stream =
+            futures::stream::once(async { Ok::<_, ProviderFailure>(std::io::Cursor::new(bytes)) })
+                .chain(futures::stream::pending());
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            parallel_sse_reply(SseStream::from_bytes_stream(stream)),
+        )
+        .await??;
+
+        assert_eq!(
+            mcp_hits(&result, &["/results"])?,
+            [SearchHit {
+                title: "Weather".into(),
+                url: "https://example.com/".into(),
+                snippet: "Snow tomorrow".into(),
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_accepts_structured_results_and_does_not_expose_rpc_error_text() -> Result<()> {
+        let reply = parallel_reply(json!({
+            "jsonrpc": "2.0", "id": PARALLEL_REQUEST_ID,
+            "result": {
+                "content": [],
+                "structuredContent": {"results": [
+                    {"title": "Weather", "url": "https://example.com/", "excerpts": ["Snow tomorrow"]}
+                ]}
+            }
+        }))?
+        .expect("matching result");
+        assert_eq!(mcp_hits(&reply, &["/results"])?[0].snippet, "Snow tomorrow");
+
+        let error = parallel_reply(json!({
+            "jsonrpc": "2.0", "id": PARALLEL_REQUEST_ID,
+            "error": {"code": -32000, "message": "Rate limit for sensitive query"}
+        }))
+        .unwrap_err();
+        assert_eq!(error, ProviderFailure::Quota);
+        assert!(!error.to_string().contains("sensitive query"));
         Ok(())
     }
 

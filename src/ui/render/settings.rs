@@ -288,9 +288,23 @@ impl Kohami {
             Section::Voice=>self.render_voice_settings(p,window,cx),
             Section::Updates => self.render_updates(s, p, cx),
             Section::Web=>col().gap_3().child(caption("Web search",p)).child(card(p)
-                .child(setting(p,"Web search","Off by default. Review the exact query before it leaves this device.",label("web-enabled",if s.web_search_enabled{"On"}else{"Off"}).toggled(s.web_search_enabled).on_click(cx.listener(|s,_,w,c|s.toggle_web(w,c)))))
-                .child(line(p)).child(setting(p,"Search provider","Changing providers turns off web search.",row().child(label("you","You.com").aria_selected(self.provider()==Provider::You).when(self.provider()==Provider::You,|b|b.bg(p.elevated)).on_click(cx.listener(|s,_,w,c|s.select_provider("you",w,c))))
-                    .child(label("brave","Brave").aria_selected(self.provider()==Provider::Brave).when(self.provider()==Provider::Brave,|b|b.bg(p.elevated)).on_click(cx.listener(|s,_,w,c|s.select_provider("brave",w,c))))))
+                .child(setting(p,"Web search","Let models suggest searches. You can still ask for a one-time search when this is off.",label("web-enabled",if s.web_search_enabled{"On"}else{"Off"}).toggled(s.web_search_enabled).on_click(cx.listener(|s,_,w,c|s.toggle_web(w,c)))))
+                .child(line(p))
+                .child(setting(
+                    p,
+                    "Always allow search",
+                    "Send search queries without review. Follow-up searches can use recent messages to identify the topic.",
+                    label("search-always-allow", if s.search_always_allow { "On" } else { "Off" })
+                        .toggled(s.search_always_allow)
+                        .disabled(!s.web_search_enabled)
+                        .on_click(cx.listener(|s, _, w, c| {
+                            s.save_settings(|s| s.search_always_allow = !s.search_always_allow, w, c);
+                        })),
+                ))
+                .child(line(p)).child(setting(p,"Search provider","Parallel doesn’t need an API key. Changing providers turns off web search.",row().flex_wrap().children(Provider::ALL.map(|provider|{
+                    let selected=self.provider()==provider;
+                    label(provider.id(),provider.label()).aria_selected(selected).when(selected,|b|b.bg(p.elevated)).on_click(cx.listener(move|s,_,w,c|s.select_provider(provider,w,c)))
+                }))))
                 .when(self.provider()==Provider::Brave,|b|b.child(line(p)).child(setting(p,"Brave API key",self.brave_key.as_ref().map_or_else(||"Not set".into(),|key|format!("{}{}",key.masked(),if self.brave_key_session{" · This session"}else{""})),row().flex_wrap()
                     .child(label("brave-help","Get a key").on_click(|_,_,c|c.open_url("https://api-dashboard.search.brave.com/")))
                     .child(label("brave-set-key","Set key").on_click(cx.listener(|s,_,w,c|s.open_modal(Modal::BraveKey,w,c))))
@@ -395,7 +409,7 @@ impl Kohami {
             Modal::DeleteMemory(..)=>("Delete memory?","This fact will no longer be recalled. Existing transcripts won’t change.".into(),"Delete memory",false,""),
             Modal::ClearMemory=>("Clear all memories?","This permanently removes all saved facts. Your chats aren’t affected.".into(),"Clear memories",false,""),
             Modal::InstallModel=>("Install Qwen3 1.7B?","Ollama will download about 1.4 GB from ollama.com. Make sure it has at least 2 GB of free disk space. No message will be sent automatically.".into(),"Install",false,""),
-            Modal::EnableWeb=>("Enable web search?",format!("{} receives only the query you approve. Chat history, memories, files and images aren’t added.",self.provider().label()),"Enable",false,""),
+            Modal::EnableWeb=>("Enable web search?",format!("Models with tools can suggest searches. You review each query before it’s sent to {}.",self.provider().label()),"Enable",false,""),
             Modal::BraveKey=>("Set Brave API key","Store the key in your OS keyring, or keep it only until Kohami closes. Setting a key does not turn on web search.".into(),"Save to keyring",true,"Brave API key"),
             Modal::Close=>("Discard unsent images?","Text drafts are saved, but unsent images will be lost.".into(),"Discard and close",false,""),
             Modal::InstallVoice(pack)=>self.voice_offer(pack),

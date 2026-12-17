@@ -724,6 +724,7 @@ impl Kohami {
         let agent_changed =
             name_changed || avatar_changed || previous.system_prompt != settings.system_prompt;
         let web_changed = previous.web_search_enabled != settings.web_search_enabled
+            || previous.search_always_allow != settings.search_always_allow
             || previous.search_provider != settings.search_provider;
         let memory_changed = previous.memory_enabled != settings.memory_enabled;
         let updates_changed = previous.auto_updates != settings.auto_updates;

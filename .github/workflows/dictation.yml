@@ -1,4 +1,4 @@
-name: Dictation GPU smoke test
+name: Offline dictation smoke test
 
 on:
   workflow_dispatch:
@@ -7,17 +7,27 @@ permissions:
   contents: read
 
 jobs:
-  gpu-smoke:
-    runs-on: [self-hosted, linux, x64, vulkan-gpu]
-    timeout-minutes: 45
+  dictation:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    env:
+      TRANSCRIBE_CMAKE_ARGS: -DTRANSCRIBE_X86_CONSERVATIVE=ON
     steps:
       - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: '0.13.7'
-      - name: Build and transcribe on the physical GPU
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libvulkan-dev libgl1-mesa-dev
+      - name: Fetch the pinned model and 16 kHz speech fixture
+        shell: bash
         run: |
-          espeak-ng -w "$RUNNER_TEMP/kohami-source.wav" "Hello, how are you?"
-          ffmpeg -nostdin -y -i "$RUNNER_TEMP/kohami-source.wav" -ac 1 -ar 16000 -c:a pcm_s16le "$RUNNER_TEMP/kohami-smoke.wav"
-          uv run --no-project --python 3.11.18 --managed-python python voice/build_dictation.py \
-            --revision "$GITHUB_SHA" --require-gpu --gpu-sample "$RUNNER_TEMP/kohami-smoke.wav"
+          cd "$RUNNER_TEMP"
+          catalog="$GITHUB_WORKSPACE/voice/dictation-assets.json"
+          file=$(jq -r '.files[0].name' "$catalog")
+          curl -fsSL --retry 3 "$(jq -r '[.base_url,.revision,.files[0].name] | join("/")' "$catalog")" -o "$file"
+          echo "$(jq -r '.files[0].sha256' "$catalog")  $file" | sha256sum -c -
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/ggml-org/whisper.cpp/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav -o jfk.wav
+      - name: Transcribe in the desktop worker without a GPU
+        env:
+          DICTATION_FIXTURE: ${{ runner.temp }}
+        run: cargo test --locked --test dictation -- --ignored --nocapture

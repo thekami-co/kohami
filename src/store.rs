@@ -175,6 +175,16 @@ fn open_connection(path: &Path) -> Result<(Connection, bool)> {
                  CHECK (auto_updates IN (0, 1));",
             )?;
         }
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('settings') WHERE name='search_always_allow')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            tx.execute_batch(
+                "ALTER TABLE settings ADD COLUMN search_always_allow INTEGER NOT NULL DEFAULT 0
+                 CHECK (search_always_allow IN (0, 1));",
+            )?;
+        }
         tx.execute(
             "UPDATE messages SET status = 'interrupted' WHERE status = 'pending'",
             [],
@@ -202,6 +212,7 @@ pub struct Settings {
     pub last_page_id: i64,
     pub memory_enabled: bool,
     pub web_search_enabled: bool,
+    pub search_always_allow: bool,
     pub search_provider: String,
     pub speak_replies: bool,
     pub rvc_enabled: bool,
@@ -255,7 +266,8 @@ fn read_settings(c: &Connection) -> Result<Settings> {
     Ok(c.query_row(
         "SELECT name, system_prompt, theme, font, reduced_motion, model, last_page_id,
                 memory_enabled, web_search_enabled, search_provider, speak_replies,
-                rvc_enabled, rvc_model, rvc_index, avatar_png, pitch, index_mix, auto_updates
+                rvc_enabled, rvc_model, rvc_index, avatar_png, pitch, index_mix, auto_updates,
+                search_always_allow
          FROM settings JOIN rvc_tuning USING (id)
          WHERE settings.id = 1",
         [],
@@ -271,6 +283,7 @@ fn read_settings(c: &Connection) -> Result<Settings> {
                 last_page_id: r.get(6)?,
                 memory_enabled: r.get(7)?,
                 web_search_enabled: r.get(8)?,
+                search_always_allow: r.get(18)?,
                 search_provider: r.get(9)?,
                 speak_replies: r.get(10)?,
                 rvc_enabled: r.get(11)?,
@@ -307,13 +320,17 @@ pub(crate) fn complete_onboarding(
 fn write_settings(c: &Connection, update: impl FnOnce(&mut Settings)) -> Result<Settings> {
     let mut s = read_settings(c)?;
     let previous_tuning = s.rvc_tuning;
+    let previous_provider = s.search_provider.clone();
     update(&mut s);
+    if !s.web_search_enabled || s.search_provider != previous_provider {
+        s.search_always_allow = false;
+    }
     ensure!(!s.name.trim().is_empty(), "Enter an agent name");
     c.execute(
         "UPDATE settings SET name=?1, system_prompt=?2, theme=?3, font=?4, reduced_motion=?5,
                 model=?6, last_page_id=?7, memory_enabled=?8, web_search_enabled=?9,
                 search_provider=?10, speak_replies=?11, rvc_enabled=?12, rvc_model=?13,
-                rvc_index=?14, avatar_png=?15, auto_updates=?16 WHERE id=1",
+                rvc_index=?14, avatar_png=?15, auto_updates=?16, search_always_allow=?17 WHERE id=1",
         params![
             s.name,
             s.system_prompt,
@@ -330,7 +347,8 @@ fn write_settings(c: &Connection, update: impl FnOnce(&mut Settings)) -> Result<
             s.rvc_model,
             s.rvc_index,
             s.avatar_png,
-            s.auto_updates
+            s.auto_updates,
+            s.search_always_allow
         ],
     )?;
     if s.rvc_tuning != previous_tuning {

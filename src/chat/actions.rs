@@ -1,10 +1,10 @@
-use super::{Decision, Event, Reply, Request, SearchPermission};
+use super::{Decision, Event, Reply, Request, SearchMode};
 use crate::{
     store::Db,
     tools::{
         ToolCall,
         files::{FileOutput, WriteBinding},
-        search::{SearchClient, SearchHit},
+        search::{SearchClient, SearchHit, validate_query},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -47,27 +47,29 @@ impl<'a> TurnActions<'a> {
         }
     }
 
-    pub(super) async fn web_search(
-        &mut self,
-        permission: &SearchPermission,
-        query: String,
-    ) -> String {
+    pub(super) async fn web_search(&mut self, query: String) -> String {
+        let permission = &self.req.search;
         if permission.enabled.is_cancelled() || self.req.cancel.is_cancelled() {
             return "Web search is off".into();
         }
-        let decision = Decision::Search {
-            provider: permission.provider,
-            query: query.clone(),
-        };
-        let query = match self.approval(decision, Some(&permission.enabled)).await {
-            Reply::Approve => query,
-            Reply::Edit(query) => query,
-            Reply::Reject => return "User continued without web search".into(),
+        let query = if permission.mode == SearchMode::AlwaysAllow && validate_query(&query).is_ok()
+        {
+            query
+        } else {
+            let decision = Decision::Search {
+                provider: permission.provider,
+                query: query.clone(),
+            };
+            match self.approval(decision, Some(&permission.enabled)).await {
+                Reply::Approve => query,
+                Reply::Edit(query) => query,
+                Reply::Reject => return "User continued without web search".into(),
+            }
         };
         let result = async {
             let client = SearchClient::new()?;
             client
-                .search_approved(permission.provider, &query, permission.key.as_deref())
+                .search(permission.provider, &query, permission.key.as_deref())
                 .await
         };
         let result = tokio::select! { biased;
@@ -117,9 +119,7 @@ impl<'a> TurnActions<'a> {
     pub(super) async fn execute(&mut self, call: ToolCall, seq: u64) -> Result<String> {
         let req = self.req;
         match call {
-            ToolCall::WebSearch { query } => Ok(self
-                .web_search(req.search.as_ref().context("Web search is off")?, query)
-                .await),
+            ToolCall::WebSearch { query } => Ok(self.web_search(query).await),
             ToolCall::LoadSkill { name } => {
                 let catalog = req.catalog.clone();
                 let result = tokio::task::spawn_blocking(move || catalog.load(&name)).await??;

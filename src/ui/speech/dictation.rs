@@ -248,10 +248,9 @@ impl Kohami {
                     "Cancelling…"
                 } else {
                     match progress.stage {
-                        InstallStage::Checking => "Checking GPU support…",
+                        InstallStage::Checking => "Checking voice input files…",
                         InstallStage::Downloading => "Downloading the voice input model…",
-                        InstallStage::Extracting => "Preparing model files…",
-                        InstallStage::Loading => "Checking that the model loads on your GPU…",
+                        InstallStage::Loading => "Loading voice input…",
                         InstallStage::Installed => "Voice input installed.",
                     }
                 }
@@ -363,7 +362,7 @@ impl Kohami {
 
 fn dictation_size(download: u64, disk: u64) -> String {
     format!(
-        "Parakeet Unified English 0.6B from Hugging Face (NVIDIA Open Model License).\n{} download · up to {} free storage required.",
+        "NVIDIA Parakeet V3, quantized by Handy (CC BY 4.0).\n{} download · up to {} free storage required.",
         download_size(download),
         download_size(disk)
     )

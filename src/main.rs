@@ -52,6 +52,15 @@ impl AssetSource for KohamiAssets {
 }
 
 fn main() -> anyhow::Result<()> {
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|s| s.to_str())
+    {
+        Some(voice::dictation::WORKER_ARG) => return voice::dictation::serve(),
+        Some(voice::worker::SPEECH_ARG) => return voice::worker::serve(),
+        _ => {}
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

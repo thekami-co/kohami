@@ -1,29 +1,20 @@
 {
-  "runtime_packs": [],
   "assets": [
     {
-      "path": "hubert/config.json",
-      "url": "https://huggingface.co/r3gm/hubert_base/resolve/10ca3ff6e99b8cc6932753989bda20bd4674644e/config.json",
-      "revision": "10ca3ff6e99b8cc6932753989bda20bd4674644e",
-      "bytes": 1420,
-      "sha256": "e62ad49f03ab922680f0395669d368fe1b67f8316898b29c5fd2b9c59ca5a3d5",
-      "license": "HuBERT repack; the publisher does not declare a license"
+      "path": "contentvec.zip",
+      "url": "https://github.com/shirohata/rvc-embedders-onnx/releases/download/v0.1.0/vc-embedders-0.1.0-rvc-fairseq-base.zip",
+      "revision": "v0.1.0",
+      "bytes": 231023923,
+      "sha256": "242b9fdec3d4e350158a5493094a9bc4cdda09ce15d2da44f7caa377cdb79377",
+      "license": "ContentVec (MIT)"
     },
     {
-      "path": "hubert/model.safetensors",
-      "url": "https://huggingface.co/r3gm/hubert_base/resolve/10ca3ff6e99b8cc6932753989bda20bd4674644e/model.safetensors",
-      "revision": "10ca3ff6e99b8cc6932753989bda20bd4674644e",
-      "bytes": 378298264,
-      "sha256": "b6acc85cc132c913188652d408ba1995f192e08a3090767a082ed3ff56897ab3",
-      "license": "HuBERT repack; the publisher does not declare a license"
-    },
-    {
-      "path": "rmvpe.pt",
-      "url": "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/e6d0c1a17da07c33557852f9dfa2bd44cc75737d/rmvpe.pt",
-      "revision": "e6d0c1a17da07c33557852f9dfa2bd44cc75737d",
-      "bytes": 181184272,
-      "sha256": "6d62215f4306e3ca278246188607209f09af3dc77ed4232efdd069798c4ec193",
-      "license": "VoiceConversionWebUI (MIT)"
+      "path": "rmvpe.onnx",
+      "url": "https://huggingface.co/Scicom-intl/rmvpe-onnx/resolve/df25b8a1296f183d0bd8ddabeb616f0dcbf26d54/rmvpe.onnx",
+      "revision": "df25b8a1296f183d0bd8ddabeb616f0dcbf26d54",
+      "bytes": 185845903,
+      "sha256": "648e1a7bf3795f39498841d35c2a100ab4997c045e7d5ed555b02aef0f3dfa32",
+      "license": "RMVPE (MIT)"
     }
   ]
 }

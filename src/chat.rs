@@ -1,4 +1,5 @@
 mod actions;
+mod search_intent;
 
 use self::actions::TurnActions;
 use crate::{
@@ -42,7 +43,7 @@ pub struct Request {
     pub skill: Option<String>,
     pub catalog: Arc<SkillCatalog>,
     pub folder: Option<Arc<FileGrant>>,
-    pub search: Option<SearchPermission>,
+    pub search: SearchPermission,
     pub memory: Option<CancellationToken>,
     pub cancel: CancellationToken,
     pub speech: Option<mpsc::Sender<String>>,
@@ -50,8 +51,16 @@ pub struct Request {
 
 pub struct SearchPermission {
     pub provider: Provider,
+    pub mode: SearchMode,
     pub key: Option<Arc<BraveKey>>,
     pub enabled: CancellationToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SearchMode {
+    ExplicitOnly,
+    Review,
+    AlwaysAllow,
 }
 
 pub enum Decision {
@@ -213,9 +222,9 @@ async fn finish_reply(
 struct ChatContext {
     completion: ChatModel,
     params: Value,
+    brief_params: Value,
     input_budget: usize,
     output_tokens: u64,
-    supports_tools: bool,
     set: ToolSet,
     definitions: Vec<Arc<ToolDefinition>>,
     tool_cost: usize,
@@ -269,6 +278,18 @@ impl SavedHistory {
             saved.cost += cost;
         }
         Ok((saved, omitted))
+    }
+
+    fn recent_user_texts(&self) -> impl Iterator<Item = &str> {
+        self.pairs.iter().rev().filter_map(|exchange| {
+            let Message::User { content } = exchange.user.as_ref() else {
+                return None;
+            };
+            content.iter().find_map(|part| match part {
+                UserContent::Text(text) if !text.text.trim().is_empty() => Some(text.text.as_str()),
+                _ => None,
+            })
+        })
     }
 
     fn fit(&mut self, available: usize) {
@@ -373,7 +394,7 @@ async fn prepare(req: &mut Request, db: &Db, ollama: &Ollama) -> Result<(Model, 
     let set = ToolSet {
         files: req.folder.is_some(),
         skills: !req.catalog.entries().is_empty(),
-        web_search: req.search.is_some(),
+        web_search: req.search.mode != SearchMode::ExplicitOnly,
         memory: recall,
     };
     let mut prompt = format!("You are {}.", req.name);
@@ -446,9 +467,9 @@ async fn prepare(req: &mut Request, db: &Db, ollama: &Ollama) -> Result<(Model, 
     let context = ChatContext {
         completion: ollama.completion_model(&model),
         params: model.chat_params(think.as_ref()),
+        brief_params: model.brief_chat_params(),
         input_budget: model.input_budget(),
         output_tokens: model.output_reserve() as u64,
-        supports_tools: model.tools,
         set,
         definitions,
         tool_cost: tools_cost / 3,
@@ -520,14 +541,14 @@ async fn generate(
     context: ChatContext,
     sources: &mut Vec<SearchHit>,
 ) -> (String, Result<()>) {
+    let search = search_intent::plan(req, &context).await;
     let ChatContext {
         completion,
         params,
         input_budget,
         output_tokens,
-        supports_tools,
-        set,
-        definitions,
+        mut set,
+        mut definitions,
         tool_cost,
         system,
         mut saved,
@@ -537,10 +558,15 @@ async fn generate(
     let system_cost = message_cost(&system);
     let mut actions = TurnActions::new(req, db, tx, sources);
     let mut active = Vec::new();
-    if !supports_tools && let Some(permission) = &req.search {
-        let query = req.text.chars().take(1000).collect();
-        let result = actions.web_search(permission, query).await;
-        let available = input_budget.saturating_sub(system_cost + message_cost(&current) + 64);
+    if !matches!(search, search_intent::Plan::Chat) {
+        // No native retry after an explicit decision, an offline request, or a routing failure.
+        set.web_search = false;
+        definitions.retain(|tool| tool.name.as_str() != "web_search");
+    }
+    if let search_intent::Plan::Lookup(query) = search {
+        let result = actions.web_search(query).await;
+        let available =
+            input_budget.saturating_sub(system_cost + message_cost(&current) + tool_cost + 64);
         if available > 0 {
             let search_context = Message::System {
                 content: limit(
@@ -548,7 +574,7 @@ async fn generate(
                     available.min(800),
                 ),
             };
-            // Non-tool search puts its system data after the current user message.
+            // Place search data after the current user message.
             active.push(Arc::new(std::mem::replace(&mut current, search_context)));
         }
     }

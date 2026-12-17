@@ -176,7 +176,17 @@ impl Converter {
     }
 }
 
-fn pcm(value: f32) -> i16 {
+pub(super) fn resample_input(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>> {
+    let Some(mut converter) = Converter::new(rate, RATE)? else {
+        return Ok(samples);
+    };
+    let mut result = Vec::with_capacity((samples.len() * RATE as usize).div_ceil(rate as usize));
+    converter.append(&samples, |s| result.extend_from_slice(s))?;
+    converter.finish(|s| result.extend_from_slice(s))?;
+    Ok(result)
+}
+
+pub(super) fn pcm(value: f32) -> i16 {
     (value.clamp(-1.0, 1.0) * 32768.0).round() as i16
 }
 
