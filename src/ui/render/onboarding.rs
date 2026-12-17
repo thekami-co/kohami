@@ -682,11 +682,7 @@ impl Kohami {
                             )
                             .child(sub("Optional", p)),
                     )
-                    .child(
-                        Textarea::new(&self.instructions)
-                            .h(px(76.))
-                            .aria_label("Instructions (optional)"),
-                    ),
+                    .child(Textarea::new(&self.instructions).aria_label("Instructions (optional)")),
             )
             .child(sub("You can change these later in Settings → Agent.", p))
     }
