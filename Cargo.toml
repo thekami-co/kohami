@@ -42,7 +42,7 @@ rubato = "0.16"
 webrtc-vad = "0.4"
 transcribe-cpp = { version = "=0.6.0", default-features = false }
 markdown = "1"
-ort = "=2.0.0-rc.12"
+ort = "=2.0.0-rc.13"
 supertonic3-tts = "=1.3.0"
 rand = "0.8"
 rand_distr = "0.4"
@@ -52,6 +52,11 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 transcribe-cpp = { version = "=0.6.0", features = ["metal"] }
+
+# Cargo 1.100 changed OUT_DIR. Take the DLL copy fix without changing
+# the Session::builder API used by supertonic3-tts.
+[patch.crates-io]
+ort-sys = { git = "https://github.com/pykeio/ort", rev = "eed56816088613b24f8d1a5bf9ae0fd43d8d6a70" }
 
 [profile.release]
 strip = "symbols"

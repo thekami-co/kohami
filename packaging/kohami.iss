@@ -18,6 +18,7 @@ WizardStyle=modern
 
 [Files]
 Source: "..\target\release\kohami.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\DirectML.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\vendor\vc-convert\LICENSE"; DestDir: "{app}\licenses"; DestName: "vc-convert.txt"; Flags: ignoreversion
 Source: "..\voice\vocal-model.LICENSE"; DestDir: "{app}\licenses"; DestName: "vocal-model.txt"; Flags: ignoreversion
 Source: "..\dist\kohami.ico"; DestDir: "{app}"; Flags: ignoreversion
