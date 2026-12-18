@@ -72,6 +72,15 @@ jobs:
       - if: runner.os == 'Linux'
         name: Install Linux build libraries
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev libvulkan-dev libgl1-mesa-dev
+      - if: runner.os == 'Linux'
+        name: Install ONNX Runtime
+        run: |
+          archive="$RUNNER_TEMP/onnxruntime-linux-x64-1.28.0.tgz"
+          curl -fsSL --retry 3 https://github.com/microsoft/onnxruntime/releases/download/v1.28.0/onnxruntime-linux-x64-1.28.0.tgz -o "$archive"
+          echo "a3e1b79d7bb1bf09696ce675f49e4064e6c81f6202b8225624fff0e93f8d6407  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "ORT_LIB_LOCATION=$RUNNER_TEMP/onnxruntime-linux-x64-1.28.0/lib" >> "$GITHUB_ENV"
+          echo "ORT_PREFER_DYNAMIC_LINK=1" >> "$GITHUB_ENV"
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
