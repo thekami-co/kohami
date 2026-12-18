@@ -26,8 +26,10 @@
 ## What you can do
 
 - **Chat locally.** Ask questions, brainstorm, or pick up an earlier conversation. Kohami saves your chat history on this device.
+- **Read and copy code.** Markdown code blocks tagged with a supported language (like `python`, `rust`, or `tsx`) use syntax colors that match your theme.
 - **Search the web without an API key.** Ask naturally, such as “Can you verify that against an official source?” Your local model drafts a query for you to review. You can enable model-suggested searches or skip query review in Settings → Web search.
 - **Talk instead of typing.** Download voice input (549 MB) or spoken replies (145 MB) in Settings. Install both for calls. Both work offline without Python, a dedicated GPU, or a custom voice.
+- **Choose a theme.** Kohami Light and Dark use Pleat’s colors. New profiles follow your device’s appearance. Pick a fixed theme in Settings → Appearance.
 - **Make your assistant yours.** Give it a name, add a picture, and tell it how to respond.
 
 Kohami is still in early development. We’re working on more fun stuff

@@ -384,6 +384,7 @@ async fn onboarding_does_not_interrupt_preexisting_profiles() -> Result<()> {
         let (mut c, _) = open_connection(&path)?;
         update_settings(&mut c, |s| {
             s.name = "Existing agent".into();
+            s.theme = "mocha".into();
             s.web_search_enabled = true;
         })?;
         c.execute_batch(
@@ -396,6 +397,7 @@ async fn onboarding_does_not_interrupt_preexisting_profiles() -> Result<()> {
     assert!(!db.needs_onboarding());
     let settings = db.call(snapshot).await?.settings;
     assert_eq!(settings.name, "Existing agent");
+    assert_eq!(settings.theme, "mocha");
     assert!(settings.web_search_enabled);
     assert!(!settings.search_always_allow);
     assert!(settings.auto_updates);

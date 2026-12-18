@@ -2,6 +2,7 @@ mod controls;
 mod conversation;
 mod render;
 mod speech;
+mod syntax;
 mod theme;
 mod toast;
 mod turn;
@@ -441,14 +442,19 @@ impl Kohami {
         .detach();
     }
 
-    fn apply_theme(&self, window: &mut Window, cx: &mut App) {
-        let choice = self.settings.as_ref();
+    fn palette(&self, window: &Window) -> Palette {
         Palette::resolve(
-            choice.map_or("mocha", |s| s.theme.as_str()),
+            self.settings
+                .as_ref()
+                .map_or("system", |s| s.theme.as_str()),
             window.appearance(),
         )
-        .apply(
-            choice.map_or("system", |s| s.font.as_str()),
+    }
+
+    fn apply_theme(&self, window: &mut Window, cx: &mut App) {
+        let choice = self.settings.as_ref();
+        self.palette(window).apply(
+            choice.map_or("geist", |s| s.font.as_str()),
             choice.is_some_and(|s| s.reduced_motion),
             window,
             cx,

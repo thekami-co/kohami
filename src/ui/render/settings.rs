@@ -1,6 +1,70 @@
 use super::*;
 use gpui_kit::base::Disableable as _;
 
+fn choices(p: Palette) -> Div {
+    row().gap_1().p_1().rounded(px(12.)).bg(p.rail).flex_wrap()
+}
+
+fn choice(id: &'static str, text: &'static str, selected: bool, p: Palette, cx: &App) -> Button {
+    label(id, text)
+        .custom(option_style(p.accent, cx).active(p.selected))
+        .h(px(32.))
+        .px_3()
+        .aria_selected(selected)
+        .selected(selected)
+}
+
+fn theme_preview(sample: Palette) -> Div {
+    let stroke = |width, color| div().w(relative(width)).h(px(4.)).rounded_full().bg(color);
+    row()
+        .flex_1()
+        .h_full()
+        .gap_0()
+        .bg(sample.canvas)
+        .rounded(px(6.))
+        .child(
+            col()
+                .w(relative(0.24))
+                .h_full()
+                .bg(sample.rail)
+                .rounded_l(px(6.))
+                .p_1()
+                .gap_1()
+                .justify_center()
+                .child(stroke(0.75, sample.muted.opacity(0.55)))
+                .child(div().h(px(8.)).rounded(px(2.)).bg(sample.selected))
+                .child(stroke(0.6, sample.muted.opacity(0.35))),
+        )
+        .child(
+            col()
+                .flex_1()
+                .p_2()
+                .gap_1()
+                .justify_center()
+                .child(
+                    div()
+                        .ml_auto()
+                        .w(relative(0.55))
+                        .h(px(10.))
+                        .rounded(px(4.))
+                        .bg(sample.bubble),
+                )
+                .child(stroke(0.72, sample.ink.opacity(0.70)))
+                .child(stroke(0.48, sample.muted.opacity(0.65)))
+                .child(
+                    row()
+                        .mt_1()
+                        .justify_end()
+                        .bg(sample.composer)
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(sample.line)
+                        .p(px(2.))
+                        .child(div().size(px(8.)).rounded(px(3.)).bg(sample.primary)),
+                ),
+        )
+}
+
 impl Kohami {
     pub(super) fn render_search(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let query = self.search.read(cx).value();
@@ -122,7 +186,7 @@ impl Kohami {
                                     .prefix(Icon::empty().path("icons/search.svg")),
                             )
                             .child(
-                                row().children(
+                                choices(p).self_start().children(
                                     [
                                         (Filter::All, "All"),
                                         (Filter::Pinned, "Pinned"),
@@ -130,15 +194,12 @@ impl Kohami {
                                         (Filter::Memories, "Memories"),
                                     ]
                                     .map(|(filter, text)| {
-                                        label(text, text)
-                                            .h(px(36.))
-                                            .px_4()
-                                            .aria_selected(self.filter == filter)
-                                            .when(self.filter == filter, |b| b.bg(p.elevated))
-                                            .on_click(cx.listener(move |s, _, _, c| {
+                                        choice(text, text, self.filter == filter, p, cx).on_click(
+                                            cx.listener(move |s, _, _, c| {
                                                 s.filter = filter;
                                                 c.notify();
-                                            }))
+                                            }),
+                                        )
                                     }),
                                 ),
                             )
@@ -173,7 +234,7 @@ impl Kohami {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut nav = col()
-            .w(px(if compact { 155. } else { 248. }))
+            .w(px(if compact { 176. } else { 232. }))
             .h_full()
             .flex_shrink_0()
             .p_3()
@@ -186,13 +247,19 @@ impl Kohami {
                     .justify_between()
                     .child(
                         label("settings-back", "Back to chat")
+                            .h(px(34.))
                             .track_focus(&self.settings_focus)
                             .icon(Icon::empty().path("icons/arrow-left.svg"))
                             .on_click(cx.listener(|s, _, w, c| s.back(w, c))),
                     )
                     .when(!compact, |r| r.child(key("Esc", p))),
             );
-        let mut items = col().gap_1().flex_1();
+        let mut items = col()
+            .id("settings-pages")
+            .gap_1()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
         for (section, title, glyph) in [
             (Section::Appearance, "Appearance", "icons/palette.svg"),
             (Section::Agent, "Agent", "icons/user.svg"),
@@ -200,29 +267,26 @@ impl Kohami {
             (Section::Memory, "Memory", "icons/brain.svg"),
             (Section::Voice, "Voice & audio", "icons/volume-2.svg"),
             (Section::Web, "Web search", "icons/globe.svg"),
-            (Section::Skills, "Skills", "icons/plug.svg"),
+            (Section::Skills, "Skills", "icons/puzzle.svg"),
             (Section::Updates, "Updates", "icons/download.svg"),
         ] {
+            let selected = section == self.section;
             items = items.child(
-                Button::new(title)
-                    .ghost()
-                    .small()
-                    .accessibility_label(title)
-                    .child(
-                        row()
-                            .w_full()
-                            .child(Icon::empty().path(glyph).small())
-                            .child(title),
-                    )
-                    .aria_selected(section == self.section)
-                    .when(section == self.section, |b| b.bg(p.surface))
+                menu_action(title, title, Icon::empty().path(glyph), p.accent, cx)
+                    .min_h(px(if compact { 36. } else { 40. }))
+                    .aria_selected(selected)
+                    .selected(selected)
                     .on_click(cx.listener(move |s, _, w, c| s.section(section, w, c))),
             );
         }
         nav = nav
-            .child(items)
             .child(line(p))
-            .child(sub("Stored locally · No account", p));
+            .when(!compact, |nav| nav.child(heading("Settings").px_3()))
+            .child(items)
+            .when(window.viewport_size().height >= px(600.), |nav| {
+                nav.child(line(p))
+                    .child(sub("Stored locally · No account", p).px_2())
+            });
         let body = if let Some(settings) = &self.settings {
             self.settings_body(settings, p, compact, window, cx)
         } else {
@@ -242,17 +306,72 @@ impl Kohami {
                     .overflow_y_scroll()
                     .child(
                         centered(720., compact)
-                            .pt_8()
-                            .pb_8()
-                            .gap_6()
-                            .child(col().gap_1().child(heading("Settings")).child(sub(
-                                "Chat history and settings are stored on this device.",
-                                p,
-                            )))
+                            .py(px(if compact { 18. } else { 32. }))
                             .child(body),
                     ),
             )
             .into_any_element()
+    }
+
+    fn theme_picker(
+        &self,
+        p: Palette,
+        selected: &str,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let columns = if compact { 2 } else { 3 };
+        col()
+            .id("theme-picker")
+            .p_4()
+            .gap_3()
+            .child(
+                col()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Theme"))
+                    .child(sub(
+                        "System follows your device’s light or dark appearance.",
+                        p,
+                    )),
+            )
+            .children(theme::THEMES.chunks(columns).map(|themes| {
+                row().children(themes.iter().map(|&(id, name)| {
+                    let sample = Palette::resolve(id, WindowAppearance::Light);
+                    let checked = selected == id;
+                    let preview = row()
+                        .gap_0()
+                        .h(px(64.))
+                        .p(px(1.))
+                        .rounded(px(7.))
+                        .bg(sample.line)
+                        .child(theme_preview(sample))
+                        .when(id == "system", |d| {
+                            d.child(theme_preview(Palette::resolve(id, WindowAppearance::Dark)))
+                        });
+                    Button::new(id)
+                        .custom(option_style(p.accent, cx).active(p.accent.opacity(0.08)))
+                        .small()
+                        .h_auto()
+                        .flex_1()
+                        .min_w_0()
+                        .p_2()
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(if checked { p.accent } else { p.line })
+                        .accessibility_label(name)
+                        .aria_selected(checked)
+                        .selected(checked)
+                        .child(
+                            col().w_full().gap_2().child(preview).child(
+                                row()
+                                    .justify_between()
+                                    .child(name)
+                                    .child(selection_mark(checked, p)),
+                            ),
+                        )
+                        .on_click(cx.listener(move |s, _, w, c| s.change_theme(id, w, c)))
+                }))
+            }))
     }
 
     pub(super) fn settings_body(
@@ -264,20 +383,36 @@ impl Kohami {
         cx: &mut Context<Self>,
     ) -> Div {
         match self.section {
-            Section::Appearance=>col().gap_3().child(caption("Appearance",p)).child(card(p)
-                .child(setting(p,"Theme","Choose a base theme or follow your system.",row().flex_wrap().children(theme::THEMES.map(|(id,text)|
-                    label(id,text).aria_selected(s.theme==id).when(s.theme==id,|b|b.bg(p.elevated)).on_click(cx.listener(move|s,_,w,c|s.change_theme(id,w,c)))))))
-                .child(line(p)).child(setting(p,"Font family","Use your platform font or choose a bundled typeface.",row().flex_wrap().children(theme::FONTS.map(|(id,text)|
-                    label(id,text).aria_selected(s.font==id).when(s.font==id,|b|b.bg(p.elevated)).on_click(cx.listener(move|s,_,w,c|s.change_font(id,w,c)))))))
-                .child(line(p)).child(setting(p,"Reduced motion","Skip animations and show a static call indicator.",label("reduced-motion",if s.reduced_motion{"On"}else{"Off"}).toggled(s.reduced_motion).on_click(cx.listener(|s,_,w,c|s.toggle_reduced(w,c))))))
-                .child(card(p).p_4().gap_2().child(caption("Keyboard shortcuts",p)).children([("New chat","Ctrl+N"),("Search","Ctrl+F"),("Toggle history","Ctrl+B"),("Settings","Ctrl+,"),("Send / new line","Enter / Shift+Enter")].map(|(name,shortcut)|row().justify_between().child(name).child(key(shortcut,p))))),
+            Section::Appearance => col().gap_4().child(heading("Appearance")).child(
+                card(p)
+                    .child(self.theme_picker(p, &s.theme, compact, cx))
+                    .child(line(p))
+                    .child(setting(p, "Font family", "Choose how text appears in Kohami.",
+                        choices(p).children(theme::FONTS.map(|(id, text)| {
+                            choice(id, text, s.font == id, p, cx)
+                                .on_click(cx.listener(move |s, _, w, c| s.change_font(id, w, c)))
+                        }))))
+                    .child(line(p))
+                    .child(setting(p, "Reduced motion", "Skip animations and keep the voice meter still.",
+                        toggle("reduced-motion", "Reduced motion", s.reduced_motion, p)
+                            .on_click(cx.listener(|s, _, w, c| s.toggle_reduced(w, c))))),
+            ).child(
+                card(p).p_4().gap_3()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Keyboard shortcuts"))
+                    .children([("New chat","Ctrl+N"),("Search","Ctrl+F"),("Toggle history","Ctrl+B"),("Settings","Ctrl+,"),("Send / new line","Enter / Shift+Enter")].map(|(name, shortcut)| {
+                        row().justify_between().child(name).child(
+                            key(shortcut, p).bg(p.rail).border_1().border_color(p.line)
+                                .rounded(px(6.)).px_2().py_1(),
+                        )
+                    })),
+            ),
             Section::Agent => self.render_agent_settings(p, cx),
-            Section::Models=>col().gap_3().child(caption("Models",p)).child(sub("Models run through Ollama at 127.0.0.1. Use OLLAMA_NO_CLOUD=1 to disable cloud features in Ollama.",p))
-                .child(self.render_models(p,compact,cx)).children(self.model_status(p,cx)),
-            Section::Memory=>col().gap_3().child(row().justify_between().child(caption("Memory",p)).child(primary("add-memory","Add memory").on_click(cx.listener(|s,_,w,c|s.open_modal(Modal::Memory(None),w,c)))))
+            Section::Models=>col().gap_4().child(heading("Models")).child(sub("Models run through Ollama at 127.0.0.1. Use OLLAMA_NO_CLOUD=1 to disable cloud features in Ollama.",p))
+                .child(self.render_models(p,cx)).children(self.model_status(p,cx)),
+            Section::Memory=>col().gap_4().child(row().justify_between().child(heading("Memory")).child(primary("add-memory","Add memory").icon(Icon::empty().path("icons/plus.svg")).on_click(cx.listener(|s,_,w,c|s.open_modal(Modal::Memory(None),w,c)))))
                 .child(sub("Saved memories are stored locally in kohami.memory.txt.", p))
-                .child(card(p).child(setting(p,"Memory in chat","Kohami can recall saved facts and suggest new memories for you to review. Turning this off keeps saved entries.",label("memory-enabled",if s.memory_enabled{"On"}else{"Off"}).toggled(s.memory_enabled).on_click(cx.listener(|s,_,w,c|s.toggle_memory(w,c))))))
-                .child(Input::new(&self.memory_search).aria_label("Search saved memories"))
+                .child(card(p).child(setting(p,"Memory in chat","Kohami can recall saved facts and suggest new memories for you to review. Turning this off keeps saved entries.",toggle("memory-enabled","Memory in chat",s.memory_enabled,p).on_click(cx.listener(|s,_,w,c|s.toggle_memory(w,c))))))
+                .child(Input::new(&self.memory_search).h(px(40.)).prefix(Icon::from(IconName::Search).small().text_color(p.accent)).aria_label("Search saved memories"))
                 .when(self.memories.is_empty(),|r|r.child(sub("No matching memories.",p)))
                 .child(col().gap_1().children(self.memories.iter().map(|m|{
                     let id=m.id;let rev=m.revision;
@@ -287,38 +422,39 @@ impl Kohami {
                 }))).child(row().justify_end().child(label("clear-memories","Clear all memories").text_color(p.danger).on_click(cx.listener(|s,_,w,c|s.open_modal(Modal::ClearMemory,w,c))))),
             Section::Voice=>self.render_voice_settings(p,window,cx),
             Section::Updates => self.render_updates(s, p, cx),
-            Section::Web=>col().gap_3().child(caption("Web search",p)).child(card(p)
-                .child(setting(p,"Web search","Let models suggest searches. You can still ask for a one-time search when this is off.",label("web-enabled",if s.web_search_enabled{"On"}else{"Off"}).toggled(s.web_search_enabled).on_click(cx.listener(|s,_,w,c|s.toggle_web(w,c)))))
+            Section::Web=>col().gap_4().child(heading("Web search")).child(card(p)
+                .child(setting(p,"Web search","Let models suggest searches. You can still ask for a one-time search when this is off.",toggle("web-enabled","Web search",s.web_search_enabled,p).on_click(cx.listener(|s,_,w,c|s.toggle_web(w,c)))))
                 .child(line(p))
                 .child(setting(
                     p,
                     "Always allow search",
                     "Send search queries without review. Follow-up searches can use recent messages to identify the topic.",
-                    label("search-always-allow", if s.search_always_allow { "On" } else { "Off" })
-                        .toggled(s.search_always_allow)
+                    toggle("search-always-allow", "Always allow search", s.search_always_allow, p)
                         .disabled(!s.web_search_enabled)
+                        .when(!s.web_search_enabled, |button| button.opacity(0.45))
                         .on_click(cx.listener(|s, _, w, c| {
                             s.save_settings(|s| s.search_always_allow = !s.search_always_allow, w, c);
                         })),
                 ))
-                .child(line(p)).child(setting(p,"Search provider","Parallel doesn’t need an API key. Changing providers turns off web search.",row().flex_wrap().children(Provider::ALL.map(|provider|{
-                    let selected=self.provider()==provider;
-                    label(provider.id(),provider.label()).aria_selected(selected).when(selected,|b|b.bg(p.elevated)).on_click(cx.listener(move|s,_,w,c|s.select_provider(provider,w,c)))
+                .child(line(p)).child(setting(p,"Search provider","Parallel doesn’t need an API key. Changing providers turns off web search.",choices(p).children(Provider::ALL.map(|provider|{
+                    choice(provider.id(),provider.label(),self.provider()==provider,p,cx).on_click(cx.listener(move|s,_,w,c|s.select_provider(provider,w,c)))
                 }))))
                 .when(self.provider()==Provider::Brave,|b|b.child(line(p)).child(setting(p,"Brave API key",self.brave_key.as_ref().map_or_else(||"Not set".into(),|key|format!("{}{}",key.masked(),if self.brave_key_session{" · This session"}else{""})),row().flex_wrap()
                     .child(label("brave-help","Get a key").on_click(|_,_,c|c.open_url("https://api-dashboard.search.brave.com/")))
                     .child(label("brave-set-key","Set key").on_click(cx.listener(|s,_,w,c|s.open_modal(Modal::BraveKey,w,c))))
                     .when(self.brave_key.is_some(),|r|r.child(label("brave-remove-key","Remove").on_click(cx.listener(|s,_,w,c|s.remove_key(w,c))))))))),
-            Section::Skills=>col().gap_3().child(caption("Skills",p)).child(sub("Kohami discovers local skills in ~/.agents/skills. Skills never grant permissions or run scripts.",p))
-                .child(row().child(label("refresh-skills","Refresh").on_click(cx.listener(|s,_,w,c|s.scan_skills(w,c)))))
-                .children(self.catalog.entries().iter().map(|e|card(p).p_3().child(div().font_weight(FontWeight::SEMIBOLD).child(e.name.clone())).child(sub(e.description.clone(),p))))
+            Section::Skills=>col().gap_4()
+                .child(row().justify_between().child(heading("Skills"))
+                    .child(label("refresh-skills","Refresh").icon(Icon::empty().path("icons/refresh-cw.svg")).on_click(cx.listener(|s,_,w,c|s.scan_skills(w,c)))))
+                .child(sub("Kohami discovers local skills in ~/.agents/skills. Skills never grant permissions or run scripts.",p))
+                .children(self.catalog.entries().iter().map(|e|card(p).p_4().gap_1().child(div().font_weight(FontWeight::SEMIBOLD).child(e.name.clone())).child(sub(e.description.clone(),p))))
                 .children(self.catalog.issues().iter().map(|issue|sub(format!("{issue:?}"),p))),
         }
     }
 
     fn render_agent_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let picking = self.agent_image_task.is_some();
-        col().gap_3().child(caption("Agent", p)).child(
+        col().gap_4().child(heading("Agent")).child(
             card(p)
                 .p_4()
                 .gap_4()
@@ -435,15 +571,22 @@ impl Kohami {
             );
         }
         if !action.is_empty() {
-            buttons = buttons.child(primary("confirm-modal", action).on_click(cx.listener(
-                |s, _, w, c| {
-                    if matches!(s.modal, Some(Modal::BraveKey)) {
-                        s.store_key(false, w, c);
-                    } else {
-                        s.confirm_modal(w, c);
-                    }
-                },
-            )));
+            let destructive = matches!(
+                modal,
+                Modal::Delete(_) | Modal::DeleteMemory(..) | Modal::ClearMemory | Modal::Close
+            );
+            buttons = buttons.child(
+                primary("confirm-modal", action)
+                    .when(destructive, |b| b.danger())
+                    .h(px(34.))
+                    .on_click(cx.listener(|s, _, w, c| {
+                        if matches!(s.modal, Some(Modal::BraveKey)) {
+                            s.store_key(false, w, c);
+                        } else {
+                            s.confirm_modal(w, c);
+                        }
+                    })),
+            );
         }
         div()
             .absolute()
@@ -459,6 +602,8 @@ impl Kohami {
                 card(p)
                     .w_full()
                     .max_w(px(460.))
+                    .rounded(px(18.))
+                    .shadow_lg()
                     .p_5()
                     .gap_4()
                     .child(heading(name))
@@ -491,6 +636,7 @@ fn search_row(
         .w_full()
         .h_auto()
         .min_h(px(if detail.is_some() { 88. } else { 60. }))
+        .rounded(px(12.))
         .bg(p.surface)
         .border_1()
         .border_color(p.line)
@@ -509,10 +655,12 @@ fn search_row(
                         .items_start()
                         .gap_4()
                         .child(
-                            div()
-                                .mt_0p5()
-                                .flex_shrink_0()
-                                .child(Icon::empty().path(glyph).small().text_color(p.muted)),
+                            div().mt_0p5().flex_shrink_0().child(
+                                Icon::empty()
+                                    .path(glyph)
+                                    .with_size(px(18.))
+                                    .text_color(p.accent),
+                            ),
                         )
                         .child(
                             col()

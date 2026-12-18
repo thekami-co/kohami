@@ -87,7 +87,7 @@ impl Kohami {
 
     pub(in crate::ui) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.speech.dictating() {
-            if let Some(stop) = &self.speech.dictate_stop {
+            if let Some((stop, _)) = &self.speech.recording {
                 stop.cancel();
             } else {
                 self.stop_audio();
@@ -153,17 +153,36 @@ impl Kohami {
             return;
         };
         let stop = CancellationToken::new();
-        let (started, ready) = tokio::sync::oneshot::channel();
+        let reduced = cx.reduce_motion();
+        let (started, ready) = oneshot::channel::<tokio::sync::watch::Receiver<Option<f32>>>();
         let recording = stop.clone();
         cx.spawn_in(window, async move |weak, cx| {
-            if ready.await.is_ok() {
-                let _ = cx.update(|_, cx| {
-                    weak.update(cx, |s, cx| {
+            let Ok(mut levels) = ready.await else { return };
+            let Ok(Some(meter)) = weak.update(cx, |s, cx| {
+                if serial != s.speech.serial {
+                    return None;
+                }
+                let meter = cx.new(|_| Meter { rms: 0., reduced });
+                s.speech.recording = Some((recording.clone(), meter.clone()));
+                cx.notify();
+                Some(meter)
+            }) else {
+                return;
+            };
+            while levels.changed().await.is_ok() {
+                let Some(rms) = *levels.borrow_and_update() else {
+                    // Automatic capture limit: show transcription just like a manual stop.
+                    recording.cancel();
+                    let _ = weak.update(cx, |s, cx| {
                         if serial == s.speech.serial {
-                            s.speech.dictate_stop = Some(recording);
                             cx.notify();
                         }
-                    })
+                    });
+                    break;
+                };
+                meter.update(cx, |meter, cx| {
+                    meter.rms = rms;
+                    cx.notify();
                 });
             }
         })
@@ -175,9 +194,9 @@ impl Kohami {
                 let mut capture = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(None),
-                    result = Dictation::start() => result?,
+                    result = Dictation::start(!reduced) => result?,
                 };
-                let _ = started.send(());
+                let _ = started.send(capture.levels());
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(None),

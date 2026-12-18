@@ -30,13 +30,8 @@ impl Kohami {
         };
         let (serial, cancel) = self.speech.activate(Mode::Call);
         self.speech.status.phase = CallPhase::Preparing;
-        let p = Palette::resolve(
-            self.settings.as_ref().map_or("mocha", |s| s.theme.as_str()),
-            window.appearance(),
-        );
         self.speech.meter = Some(cx.new(|_| Meter {
             rms: 0.,
-            color: p.attention,
             reduced: self.settings.as_ref().is_some_and(|s| s.reduced_motion),
         }));
         self.run(
@@ -155,6 +150,11 @@ impl Kohami {
                         Button::new("mute-call")
                             .ghost()
                             .small()
+                            .icon(gpui_kit::component::Icon::empty().path(if status.muted {
+                                "icons/mic-off.svg"
+                            } else {
+                                "icons/mic.svg"
+                            }))
                             .label(if status.muted { "Unmute" } else { "Mute" })
                             .toggled(status.muted)
                             .on_click(cx.listener(|s, _, _, cx| {
@@ -168,6 +168,7 @@ impl Kohami {
                         Button::new("end-call")
                             .danger()
                             .small()
+                            .icon(gpui_kit::component::Icon::empty().path("icons/phone-off.svg"))
                             .label("End call")
                             .on_click(cx.listener(|s, _, w, c| {
                                 s.stop_audio();

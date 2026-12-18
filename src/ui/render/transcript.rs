@@ -27,14 +27,19 @@ impl Kohami {
         let mut content = col()
             .min_w_0()
             .gap_2()
-            .text_size(px(15.))
-            .line_height(relative(1.6))
+            .text_size(px(CHAT_TEXT_SIZE))
+            .line_height(relative(1.55))
             .when(call, |r| r.italic());
         if user {
             content = content
                 .max_w(relative(0.8))
                 .rounded(px(16.))
-                .bg(p.surface)
+                .bg(p.bubble)
+                .when(p.pleat, |c| {
+                    c.relative()
+                        .rounded_tr(px(0.))
+                        .child(paper_corner(p.canvas, rgb(theme::LILAC).into()))
+                })
                 .px_4()
                 .py_3();
         } else {
@@ -88,14 +93,17 @@ impl Kohami {
                             })
                             .code_block(
                                 StyleRefinement::default()
+                                    .pt(px(40.))
+                                    .text_size(px(14.))
                                     .not_italic()
-                                    .font_family("JetBrains Mono"),
+                                    .font_family(theme::CODE_FONT),
                             ),
                     )
                     .inline_code_style(
                         StyleRefinement::default()
+                            .text_size(px(14.))
                             .not_italic()
-                            .font_family("JetBrains Mono"),
+                            .font_family(theme::CODE_FONT),
                     )
                     .code_block_actions(move |block, _, _| {
                         let copy_owner = copy_owner.clone();
@@ -293,8 +301,8 @@ impl Kohami {
                             .bg(p.rail)
                             .rounded(px(8.))
                             .p_2()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(12.))
+                            .font_family(theme::CODE_FONT)
+                            .text_size(px(14.))
                             .children(review.diff.lines().map(|l| {
                                 div()
                                     .text_color(if l.starts_with('+') {

@@ -23,10 +23,12 @@ gpui_kit::assets::icon_assets!(
         Download,
         Image,
         MessageSquare,
+        MicOff,
         Phone,
+        PhoneOff,
         Pin,
         PinOff,
-        Plug,
+        Puzzle,
         RefreshCw,
         SquarePen,
         Trash,
@@ -68,10 +70,21 @@ fn main() -> anyhow::Result<()> {
     gpui_kit::application()
         .with_assets(KohamiAssets)
         .run(move |cx| {
-            let _ = cx.text_system().add_fonts(vec![
-                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter.ttf")),
-                std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono.ttf")),
-            ]);
+            // GPUI on Linux matches discrete faces, not a variable font's weight axis.
+            cx.text_system()
+                .add_fonts(vec![
+                    Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Regular.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Medium.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/Geist-SemiBold.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Bold.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Italic.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/Geist-BoldItalic.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/MapleMono-Regular.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/MapleMono-Bold.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/MapleMono-Italic.ttf")),
+                    Cow::Borrowed(include_bytes!("../assets/fonts/MapleMono-BoldItalic.ttf")),
+                ])
+                .expect("register bundled fonts");
             gpui_kit::init(cx);
             ui::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);

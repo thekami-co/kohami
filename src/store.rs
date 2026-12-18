@@ -276,7 +276,10 @@ fn read_settings(c: &Connection) -> Result<Settings> {
                 name: r.get(0)?,
                 system_prompt: r.get(1)?,
                 theme: r.get(2)?,
-                font: r.get(3)?,
+                font: match r.get::<_, String>(3)? {
+                    old if matches!(old.as_str(), "system" | "inter") => "geist".into(),
+                    font => font,
+                },
                 reduced_motion: r.get(4)?,
                 auto_updates: r.get(17)?,
                 model: r.get(5)?,

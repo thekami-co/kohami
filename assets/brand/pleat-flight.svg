@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="390" height="144" viewBox="0 0 390 144">
+  <title>Pleat’s paper planes</title>
+  <ellipse cx="195" cy="127" rx="51" ry="5" fill="#9978CF" opacity=".22"/>
+  <g fill="none" stroke="#A08BC9" stroke-width="1.6" stroke-dasharray="4 5" stroke-linecap="round">
+    <path d="M7 106C30 126 72 115 69 95C67 77 40 89 53 102C76 124 118 80 94 53"/>
+    <path d="M254 100C280 119 327 109 319 89C313 74 292 86 303 97C324 118 348 79 340 54"/>
+  </g>
+  <g stroke="#30234F" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke-width="2.2">
+      <path d="M108 40L53 21L81 59L88 45Z" fill="#CBA6F7"/>
+      <path d="M53 21L88 45L86 54L96 43Z" fill="#9A74D1"/>
+      <path d="M81 59L86 54L88 45Z" fill="#FFF5E4"/>
+    </g>
+    <g stroke-width="2.6">
+      <path d="M306 38L375 12L346 64L334 44Z" fill="#C1FF72"/>
+      <path d="M375 12L334 44L337 59L322 42Z" fill="#91CA4C"/>
+      <path d="M346 64L337 59L334 44Z" fill="#FFF5E4"/>
+    </g>
+  </g>
+</svg>

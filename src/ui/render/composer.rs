@@ -1,17 +1,23 @@
 use super::*;
-use gpui_kit::{base::Disableable as _, component::live_region::LiveRegion};
+use gpui_kit::{
+    base::{Disableable as _, motion},
+    component::live_region::LiveRegion,
+};
+use speech::DictationStatus;
 
 impl Kohami {
     pub(super) fn render_composer(
         &self,
         view: &ChatView,
         p: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let owner = self.page;
         let generating = self.active.as_ref().is_some_and(|a| a.page == owner);
         let weak = cx.weak_entity();
         let call = self.speech.call_active();
+        let dictation = self.speech.dictation_status();
         let cannot_see =
             !view.attachments.is_empty() && self.current_model().is_some_and(|m| !m.vision);
         let mut editor = card(p)
@@ -98,7 +104,7 @@ impl Kohami {
                     .appearance(false)
                     .bordered(false)
                     .aria_label("Message")
-                    .text_size(px(15.))
+                    .text_size(px(CHAT_TEXT_SIZE))
                     .on_paste(move |item, w, c| {
                         let Some(image) = item.entries().iter().find_map(|e| match e {
                             ClipboardEntry::Image(i) => Some(i),
@@ -110,27 +116,50 @@ impl Kohami {
                         true
                     }),
             )
+            .when_some(dictation, |editor, status| {
+                let (meter, message) = match status {
+                    DictationStatus::Starting => (None, "Starting voice input · Esc to cancel"),
+                    DictationStatus::Recording(meter) => (
+                        Some(meter.clone()),
+                        "Dictating · Stop to insert text, Esc to discard",
+                    ),
+                    DictationStatus::Transcribing => (None, "Transcribing…"),
+                };
+                editor.child(
+                    row().min_h(px(24.)).children(meter).child(
+                        LiveRegion::new("dictation-status", message)
+                            .text_size(px(13.))
+                            .text_color(p.muted),
+                    ),
+                )
+            })
             .child(
                 row()
                     .justify_between()
-                    .child(self.render_add(view, p, cx))
+                    .child(self.render_add(view, p, window, cx))
                     .child(row().gap_1().when(!call, |r| {
+                        let mic = match dictation {
+                            None => icon("dictate", "icons/mic.svg", "Voice dictation"),
+                            Some(DictationStatus::Starting) => {
+                                icon("dictate", "icons/x.svg", "Cancel voice input")
+                            }
+                            Some(DictationStatus::Recording(_)) => {
+                                icon("dictate", "icons/square.svg", "Stop dictation").primary()
+                            }
+                            Some(DictationStatus::Transcribing) => {
+                                icon("dictate", "icons/loader-circle.svg", "Transcribing")
+                                    .loading(!cx.reduce_motion())
+                                    .disabled(true)
+                            }
+                        };
                         r.child(
-                            icon(
-                                "dictate",
-                                "icons/mic.svg",
-                                if self.speech.dictating() {
-                                    "Stop dictation"
-                                } else {
-                                    "Voice dictation"
-                                },
-                            )
-                            .size(px(32.))
-                            .on_click(cx.listener(|s, _, w, c| s.toggle_dictation(w, c))),
+                            mic.size(px(32.))
+                                .on_click(cx.listener(|s, _, w, c| s.toggle_dictation(w, c))),
                         )
                         .child(
                             icon("call", "icons/phone.svg", "Start voice call")
                                 .size(px(32.))
+                                .disabled(dictation.is_some())
                                 .on_click(cx.listener(|s, _, w, c| s.start_call(w, c))),
                         )
                         .child(if generating {
@@ -159,24 +188,34 @@ impl Kohami {
                         })
                     })),
             )
-            .when_some(self.speech.dictation_status(), |editor, status| {
-                editor.child(
-                    LiveRegion::new("dictation-status", status)
-                        .text_size(px(13.))
-                        .text_color(p.muted),
-                )
-            })
             .children(self.render_dictation_install(false, p, cx))
             .when(call, |e| e.child(self.render_call(p, cx)))
     }
 
-    pub(super) fn render_add(
+    fn render_add(
         &self,
         view: &ChatView,
         p: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Popover {
         let open = matches!(self.panel, Panel::Add | Panel::Skills);
+        let angle = motion::transition(
+            "composer-plus",
+            if open {
+                std::f32::consts::FRAC_PI_4
+            } else {
+                0.
+            },
+            motion::Transition::new(Duration::from_millis(160)),
+            window,
+            cx,
+        );
+        let label = if open {
+            "Close tools"
+        } else {
+            "Add attachments or tools"
+        };
         let weak = cx.weak_entity();
         dropdown(
             "composer-tools",
@@ -184,7 +223,7 @@ impl Kohami {
             if self.panel == Panel::Skills {
                 320.
             } else {
-                208.
+                240.
             },
             p,
         )
@@ -200,9 +239,19 @@ impl Kohami {
             });
         })
         .trigger(
-            icon("add", "icons/plus.svg", "Add attachments or tools")
+            Button::new("add")
+                .ghost()
+                .small()
+                .size(px(32.))
                 .aria_expanded(open)
-                .size(px(32.)),
+                .accessibility_label(label)
+                .tooltip(label)
+                .child(
+                    Icon::empty()
+                        .path("icons/plus.svg")
+                        .with_size(px(18.))
+                        .rotate(radians(angle)),
+                ),
         )
         .when(open, |popover| {
             if self.panel == Panel::Skills {
@@ -228,12 +277,7 @@ impl Kohami {
         cx.notify();
     }
 
-    pub(super) fn render_tool_actions(
-        &self,
-        view: &ChatView,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_tool_actions(&self, view: &ChatView, p: Palette, cx: &mut Context<Self>) -> Div {
         let web = self.settings.as_ref().is_some_and(|s| s.web_search_enabled);
         let folder_label = if view.folder.is_some() {
             "Change folder"
@@ -245,34 +289,22 @@ impl Kohami {
         } else {
             "Folder access is limited to this chat. You approve every change."
         };
-        let action = |id: &'static str, text: &'static str, glyph: &'static str| {
-            menu_row(id).accessibility_label(text).child(
-                row()
-                    .w_full()
-                    .child(Icon::empty().path(glyph).small())
-                    .child(text),
-            )
+        let action = |id, text, glyph: &'static str| {
+            menu_action(id, text, Icon::empty().path(glyph), p.accent, cx)
         };
         col()
             .gap_1()
             .child(
-                menu_row("web-toggle")
-                    .accessibility_label("Web search")
+                action("web-toggle", "Web search", "icons/globe.svg")
                     .toggled(web)
                     .selected(web)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                row()
-                                    .child(Icon::empty().path("icons/globe.svg").small())
-                                    .child("Web search"),
-                            )
-                            .child(caption(if web { "On" } else { "Off" }, p)),
-                    )
+                    .child(ToggleTrack {
+                        checked: web,
+                        palette: p,
+                    })
                     .on_click(cx.listener(|s, _, w, c| s.toggle_web(w, c))),
             )
+            .child(div().px_3().py_1().child(line(p)))
             .child(
                 action("attach-image", "Attach image", "icons/image.svg")
                     .on_click(cx.listener(|s, _, w, c| s.choose_image(false, w, c))),
@@ -283,7 +315,13 @@ impl Kohami {
                     .on_click(cx.listener(|s, _, w, c| s.choose_folder(w, c))),
             )
             .child(
-                action("use-skill", "Use skill", "icons/plug.svg")
+                action("use-skill", "Use skill", "icons/puzzle.svg")
+                    .child(
+                        Icon::empty()
+                            .path("icons/chevron-right.svg")
+                            .small()
+                            .text_color(p.muted),
+                    )
                     .track_focus(&self.skill_picker_focus)
                     .on_click(cx.listener(|s, _, w, c| s.open_skill_picker(Panel::Skills, w, c))),
             )
@@ -326,7 +364,7 @@ impl Kohami {
                 .children(matches.map(|entry| {
                     let name = entry.name.clone();
                     let selected = view.skill.as_deref() == Some(name.as_str());
-                    menu_row(SharedString::from(name.clone()))
+                    menu_row(SharedString::from(name.clone()), p.accent, cx)
                         .accessibility_label(name.clone())
                         .aria_selected(selected)
                         .selected(selected)
@@ -339,7 +377,11 @@ impl Kohami {
                                         .min_w_0()
                                         .whitespace_normal()
                                         .gap_1()
-                                        .child(name.clone())
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(name.clone()),
+                                        )
                                         .child(
                                             div()
                                                 .text_color(p.muted)
@@ -347,11 +389,7 @@ impl Kohami {
                                                 .child(entry.description.clone()),
                                         ),
                                 )
-                                .child(div().w(px(16.)).flex_shrink_0().when(selected, |slot| {
-                                    slot.child(
-                                        Icon::from(IconName::Check).small().text_color(p.accent),
-                                    )
-                                })),
+                                .child(selection_mark(selected, p)),
                         )
                         .on_click(cx.listener(move |s, _, w, c| {
                             if let Some(v) = s.chats.get_mut(&owner) {
@@ -372,15 +410,22 @@ impl Kohami {
                     .child(caption("Local skills", p))
                     .when(self.panel == Panel::Skills, |r| {
                         r.child(
-                            label("back-tools", "Back").on_click(cx.listener(|s, _, w, c| {
-                                s.switch_panel(Panel::Add, c);
-                                let focus = s.skill_picker_focus.clone();
-                                w.defer(c, move |w, c| focus.focus(w, c));
-                            })),
+                            label("back-tools", "Back")
+                                .icon(Icon::empty().path("icons/arrow-left.svg"))
+                                .on_click(cx.listener(|s, _, w, c| {
+                                    s.switch_panel(Panel::Add, c);
+                                    let focus = s.skill_picker_focus.clone();
+                                    w.defer(c, move |w, c| focus.focus(w, c));
+                                })),
                         )
                     }),
             )
-            .child(Input::new(&self.skill_query).aria_label("Find a local skill"))
+            .child(
+                Input::new(&self.skill_query)
+                    .h(px(40.))
+                    .prefix(Icon::from(IconName::Search).small().text_color(p.accent))
+                    .aria_label("Find a local skill"),
+            )
             .child(results)
     }
 }

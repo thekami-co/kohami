@@ -1,6 +1,10 @@
 # Kohami chat workspace
 
-Scope: the chat home, its header and composer, and the menus and pickers they open. Keep the conversation visually dominant. Settings and the Rename dialog are outside this refinement. Use the existing GPUI Kit controls and Catppuccin palette; see [the design system](stitch_ai_app/kai_design_system.md) for broader conventions.
+Scope: the chat home, its header and composer, and the menus and pickers they open. Keep the conversation visually dominant. Use the existing GPUI Kit controls.
+
+## Kohami themes
+
+Use Pleat’s ink plum and lime together for primary actions, reversing them on the midnight canvas in Dark. Keep lilac on the paper surfaces: selected conversations and user messages have folded corners that echo Pleat’s ears. The welcome illustration pairs Pleat with two folded paper planes. System follows the device’s appearance using this pair. Mocha, Latte and Frappé remain available in Settings → Appearance.
 
 ## Menus and pickers
 

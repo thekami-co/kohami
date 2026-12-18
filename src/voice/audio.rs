@@ -645,19 +645,20 @@ impl Playback {
 pub struct Dictation {
     _discard: DropGuard,
     stop: CancellationToken,
-    ready: watch::Receiver<bool>,
+    levels: watch::Receiver<Option<f32>>,
     task: JoinHandle<Result<Vec<i16>>>,
 }
 
 impl Dictation {
-    pub async fn start() -> Result<Self> {
+    pub async fn start(metered: bool) -> Result<Self> {
         let mut capture = Capture::start().await?;
         let stop = CancellationToken::new();
         let discard = CancellationToken::new();
-        let (end, ready) = watch::channel(false);
+        let (level, levels) = watch::channel(Some(0.));
         let (finish, abort) = (stop.clone(), discard.clone());
         let task = tokio::spawn(async move {
             let mut samples = Vec::new();
+            let mut measured = 0;
             let drain = loop {
                 if samples.len() >= MAX_SAMPLES {
                     break false;
@@ -668,6 +669,17 @@ impl Dictation {
                     _ = finish.cancelled() => break true,
                     data = capture.read_into(&mut samples) => data?,
                 }
+                if metered && samples.len() - measured >= FRAME * 2 {
+                    let strength = rms(&samples[measured..]);
+                    level.send_if_modified(|prev| {
+                        if prev.is_some_and(|old| (strength - old).abs() < 0.001) {
+                            return false;
+                        }
+                        *prev = Some(strength);
+                        true
+                    });
+                    measured = samples.len();
+                }
             };
             if drain {
                 capture.finish(&mut samples).await?;
@@ -675,19 +687,24 @@ impl Dictation {
                 drop(capture);
             }
             samples.truncate(MAX_SAMPLES);
-            end.send_replace(true);
+            level.send_replace(None);
             Ok(samples)
         });
         Ok(Self {
             _discard: discard.drop_guard(),
             stop,
-            ready,
+            levels,
             task,
         })
     }
 
+    /// Normalized microphone RMS while recording; `None` once capture ends.
+    pub fn levels(&self) -> watch::Receiver<Option<f32>> {
+        self.levels.clone()
+    }
+
     pub async fn completion(&mut self) {
-        let _ = self.ready.wait_for(|complete| *complete).await;
+        let _ = self.levels.wait_for(Option::is_none).await;
     }
 
     pub async fn finish(
@@ -712,6 +729,25 @@ impl Dictation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn silence_and_voice_do_not_end_dictation_before_the_capture_limit() {
+        let (level, levels) = watch::channel(Some(0.));
+        let mut recording = Dictation {
+            _discard: CancellationToken::new().drop_guard(),
+            stop: CancellationToken::new(),
+            levels,
+            task: tokio::spawn(async { Ok(Vec::new()) }),
+        };
+        let completion = recording.completion();
+        tokio::pin!(completion);
+        for strength in [0.25, 0.] {
+            level.send_replace(Some(strength));
+            assert!(futures::poll!(completion.as_mut()).is_pending());
+        }
+        level.send_replace(None);
+        assert!(futures::poll!(completion.as_mut()).is_ready());
+    }
 
     #[tokio::test]
     async fn stopping_capture_keeps_samples_from_the_last_callback() -> Result<()> {

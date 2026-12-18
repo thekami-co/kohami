@@ -265,8 +265,8 @@ impl Kohami {
             }
         };
         col()
-            .gap_3()
-            .child(caption("Updates", p))
+            .gap_4()
+            .child(heading("Updates"))
             .child(card(p).child(setting(
                 p,
                 "Automatically check for updates",
@@ -277,9 +277,7 @@ impl Kohami {
                 } else {
                     "Check installed voice files at startup and every 6 hours. Downloads always need your approval."
                 },
-                label("automatic-updates", if auto { "On" } else { "Off" })
-                    .accessibility_label("Automatically check for updates")
-                    .toggled(auto)
+                toggle("automatic-updates", "Automatically check for updates", auto, p)
                     .on_click(cx.listener(|s, _, w, c| {
                         s.save_settings(|s| s.auto_updates = !s.auto_updates, w, c);
                     })),

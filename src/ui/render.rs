@@ -5,10 +5,10 @@ mod transcript;
 mod updates;
 
 use super::*;
-use gpui_kit::base::{Disableable as _, FocusTrapElement as _, Selectable as _};
+use gpui_kit::base::{Disableable as _, FocusTrapElement as _, Selectable as _, motion};
 use gpui_kit::component::{
     Icon, IconName, Sizable, Theme, TitleBar,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{Input, Textarea},
     popover::Popover,
     text::{TextView, TextViewStyle},
@@ -16,6 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 const CHAT_WIDTH: f32 = 720.;
+const CHAT_TEXT_SIZE: f32 = 16.;
 
 struct RailResize;
 
@@ -43,18 +44,109 @@ fn dropdown(id: impl Into<ElementId>, anchor: Anchor, width: f32, p: Palette) ->
         .w(px(width))
         .p_3()
         .bg(p.elevated)
+        .rounded(px(18.))
+        .shadow_lg()
+        .border_1()
+        .border_color(p.ink.opacity(0.10))
 }
 
-fn menu_row(id: impl Into<ElementId>) -> Button {
+fn option_style(accent: Hsla, cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .hover(accent.opacity(0.10))
+        .active(accent.opacity(0.18))
+}
+
+fn menu_row(id: impl Into<ElementId>, accent: Hsla, cx: &App) -> Button {
     Button::new(id)
-        .ghost()
+        .custom(option_style(accent, cx))
         .small()
+        .rounded(px(10.))
         .h_auto()
-        .min_h(px(36.))
+        .min_h(px(40.))
         .px_3()
         .py_2()
         .w_full()
         .justify_start()
+}
+
+fn menu_action(id: &'static str, text: &'static str, icon: Icon, accent: Hsla, cx: &App) -> Button {
+    menu_row(id, accent, cx).accessibility_label(text).child(
+        row()
+            .flex_1()
+            .text_size(px(14.))
+            .child(icon.with_size(px(18.)).text_color(accent))
+            .child(text),
+    )
+}
+
+fn selection_mark(selected: bool, p: Palette) -> Div {
+    div().w(px(16.)).flex_shrink_0().when(selected, |slot| {
+        slot.child(Icon::from(IconName::Check).small().text_color(p.accent))
+    })
+}
+
+// A single button owns focus, its accessible name, and the toggled state.
+#[derive(IntoElement)]
+struct ToggleTrack {
+    checked: bool,
+    palette: Palette,
+}
+
+impl RenderOnce for ToggleTrack {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let thumb = motion::transition(
+            "toggle-thumb",
+            if self.checked { px(16.) } else { px(0.) },
+            motion::Transition::new(Duration::from_millis(160)),
+            window,
+            cx,
+        );
+        div()
+            .relative()
+            .w(px(36.))
+            .h(px(20.))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(if self.checked {
+                p.primary
+            } else {
+                p.muted.opacity(0.24)
+            })
+            .when(self.checked, |track| {
+                track.child(
+                    div().absolute().left(px(3.)).top(px(4.)).child(
+                        Icon::from(IconName::Check)
+                            .with_size(px(12.))
+                            .text_color(p.on_primary),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(3.) + thumb)
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(if self.checked { p.on_primary } else { p.ink }),
+            )
+    }
+}
+
+pub(super) fn toggle(id: &'static str, title: &'static str, checked: bool, p: Palette) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .w(px(48.))
+        .h(px(32.))
+        .px_1()
+        .accessibility_label(title)
+        .toggled(checked)
+        .child(ToggleTrack {
+            checked,
+            palette: p,
+        })
 }
 
 fn primary(id: &'static str, text: &'static str) -> Button {
@@ -82,7 +174,7 @@ fn panel_entrance(panel: Div, id: impl Into<ElementId>) -> impl IntoElement {
     )
 }
 
-fn heading(text: impl Into<SharedString>) -> Div {
+pub(super) fn heading(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(22.))
         .font_weight(FontWeight::SEMIBOLD)
@@ -96,7 +188,7 @@ fn sub(text: impl Into<SharedString>, p: Palette) -> Div {
 }
 fn caption(text: &'static str, p: Palette) -> Div {
     div()
-        .text_size(px(11.))
+        .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.muted)
         .child(text)
@@ -112,6 +204,20 @@ fn chat_lane(compact: bool) -> Div {
     let gutter = if compact { 16. } else { 24. };
     centered(CHAT_WIDTH + 2. * gutter, compact).px(px(gutter))
 }
+fn paper_corner(backdrop: Hsla, fold: Hsla) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .size(px(14.))
+        .rounded_bl(px(4.))
+        .bg(linear_gradient(
+            45.,
+            linear_color_stop(fold, 0.48),
+            linear_color_stop(backdrop, 0.52),
+        ))
+}
+
 fn card(p: Palette) -> Div {
     col()
         .rounded(px(12.))
@@ -121,8 +227,8 @@ fn card(p: Palette) -> Div {
 }
 fn key(text: &'static str, p: Palette) -> Div {
     div()
-        .font_family("JetBrains Mono")
-        .text_size(px(11.))
+        .font_family(theme::CODE_FONT)
+        .text_size(px(12.))
         .text_color(p.muted)
         .child(text)
 }
@@ -132,10 +238,7 @@ fn clipped(text: impl Into<SharedString>) -> Div {
 
 impl Render for Kohami {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::resolve(
-            self.settings.as_ref().map_or("mocha", |s| s.theme.as_str()),
-            window.appearance(),
-        );
+        let p = self.palette(window);
         let viewport = window.viewport_size().width;
         let compact = viewport < px(820.);
         let content = if let Some(setup) = &self.onboarding {
@@ -224,6 +327,8 @@ fn agent_mark(p: Palette, size: f32, name: &str, avatar: Option<&Arc<gpui_kit::I
                 .object_fit(ObjectFit::Cover)
                 .rounded(radius),
         )
+    } else if name == "Kohami" {
+        mark.child(crate::brand::icon(size))
     } else {
         mark.child(
             name.chars()
@@ -352,7 +457,13 @@ impl Kohami {
                                                             .text_size(px(12.)),
                                                     )
                                                     .child(
-                                                        Icon::from(IconName::ChevronDown).small(),
+                                                        Icon::from(if open {
+                                                            IconName::ChevronUp
+                                                        } else {
+                                                            IconName::ChevronDown
+                                                        })
+                                                        .small()
+                                                        .text_color(p.muted),
                                                     ),
                                             ),
                                     )
@@ -470,11 +581,30 @@ impl Kohami {
                     ))
                 });
         } else {
-            let mascot_size = if window.viewport_size().height < px(560.) {
+            let height = window.viewport_size().height;
+            let short = p.pleat && height < px(560.);
+            let mascot_size = if short {
+                52.
+            } else if height < px(560.) {
                 72.
+            } else if p.pleat {
+                120.
             } else {
                 104.
             };
+            let mascot = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(p.pleat, |d| {
+                    d.child(crate::brand::paper_planes(mascot_size))
+                })
+                .child(
+                    div()
+                        .when(p.pleat, |d| d.absolute())
+                        .child(crate::brand::welcome(self.page, p.dark, mascot_size)),
+                );
             main = main.child(
                 col()
                     .flex_1()
@@ -482,19 +612,19 @@ impl Kohami {
                     .justify_center()
                     .items_center()
                     .child(
-                    centered(460., compact)
-                        .items_center()
-                        .gap_3()
-                        .child(crate::brand::welcome(self.page, p.dark, mascot_size))
-                        .child(heading("Start a conversation"))
-                        .child(
-                            sub(
-                                "Type a message, then press Enter to send. Your conversations stay on this device.",
-                                p,
-                            )
-                            .text_center(),
-                        ),
-                ),
+                        centered(460., compact)
+                            .items_center()
+                            .gap(if short { px(4.) } else { px(12.) })
+                            .child(mascot)
+                            .child(heading("Start a conversation"))
+                            .child(
+                                sub(
+                                    "Type a message, then press Enter to send. Your conversations stay on this device.",
+                                    p,
+                                )
+                                .text_center(),
+                            ),
+                    ),
             );
         }
         if let Some(view) = view {
@@ -520,7 +650,7 @@ impl Kohami {
                         |c, a| c.child(self.render_approval(a, p, cx)),
                     )
                     .when_some(self.model_status(p, cx), |c, status| c.child(status))
-                    .child(self.render_composer(view, p, cx)),
+                    .child(self.render_composer(view, p, window, cx)),
             );
         }
         let progress = self.rail_motion.and_then(|motion| {
@@ -688,10 +818,22 @@ impl Kohami {
                         .px_1()
                         .border_1()
                         .border_color(gpui_kit::transparent_black())
-                        .when(id == self.page, |t| t.bg(p.surface).border_color(p.line))
+                        .when(id != self.page, |t| t.hover(|t| t.bg(p.surface)))
+                        .when(id == self.page, |t| {
+                            let t = t.bg(p.selected);
+                            if p.pleat {
+                                t.relative().rounded_tr(px(0.)).child(
+                                    paper_corner(p.rail, rgb(theme::LIME).into())
+                                        .top(px(-1.))
+                                        .right(px(-1.)),
+                                )
+                            } else {
+                                t.border_color(p.line)
+                            }
+                        })
                         .child(
                             Button::new(SharedString::from(format!("page-{id}")))
-                                .ghost()
+                                .custom(ButtonCustomVariant::new(cx))
                                 .small()
                                 .h(px(38.))
                                 .flex_1()
@@ -764,7 +906,7 @@ impl Kohami {
         } else {
             SharedString::from(format!("options-{id}")).into()
         };
-        dropdown(menu_id, Anchor::TopRight, 208., p)
+        dropdown(menu_id, Anchor::TopRight, 240., p)
             .open(open)
             .on_open_change(move |open, _, cx| {
                 let _ = weak.update(cx, |s, cx| {
@@ -778,7 +920,11 @@ impl Kohami {
             })
             .trigger(
                 Button::new("chat-options-trigger")
-                    .ghost()
+                    .when_else(
+                        panel == Panel::ChatOptions,
+                        |b| b.ghost(),
+                        |b| b.custom(ButtonCustomVariant::new(cx).hover_foreground(p.accent)),
+                    )
                     .small()
                     .size(px(32.))
                     .icon(Icon::from(IconName::Ellipsis).when(
@@ -791,12 +937,9 @@ impl Kohami {
             )
             .when(open, |menu| {
                 let pinned = self.pages.iter().any(|page| page.id == id && page.pinned);
-                let action = |id, text, icon| {
-                    menu_row(id)
-                        .accessibility_label(text)
-                        .child(row().w_full().child(Icon::from(icon).small()).child(text))
-                };
                 use gpui_kit::assets::IconName as Glyph;
+                let action =
+                    |id, text, glyph: Glyph| menu_action(id, text, Icon::from(glyph), p.accent, cx);
                 menu.child(
                     col()
                         .gap_1()
@@ -815,12 +958,21 @@ impl Kohami {
                             action("export-chat", "Export Markdown", Glyph::Download)
                                 .on_click(cx.listener(move |s, _, w, c| s.export(id, w, c))),
                         )
+                        .child(div().px_3().py_1().child(line(p)))
                         .child(
-                            action("delete-chat", "Delete chat", Glyph::Trash)
-                                .text_color(p.danger)
-                                .on_click(cx.listener(move |s, _, w, c| {
+                            menu_action(
+                                "delete-chat",
+                                "Delete chat",
+                                Icon::from(Glyph::Trash),
+                                p.danger,
+                                cx,
+                            )
+                            .text_color(p.danger)
+                            .on_click(
+                                cx.listener(move |s, _, w, c| {
                                     s.open_modal(Modal::Delete(id), w, c)
-                                })),
+                                }),
+                            ),
                         ),
                 )
             })
@@ -876,22 +1028,26 @@ impl Kohami {
         )
     }
 
-    fn render_models(&self, p: Palette, compact: bool, cx: &mut Context<Self>) -> Div {
-        centered(800., compact).pt_2().child(
-            card(p)
-                .p_3()
-                .gap_2()
-                .child(
-                    row()
-                        .justify_between()
-                        .child(caption("Local models", p))
-                        .child(
-                            label("refresh-model-list", "Refresh")
-                                .on_click(cx.listener(|s, _, w, c| s.refresh_models(w, c))),
-                        ),
-                )
-                .child(self.model_rows("", false, p, cx)),
-        )
+    fn render_models(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        card(p)
+            .p_3()
+            .gap_2()
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Local models"),
+                    )
+                    .child(
+                        label("refresh-model-list", "Refresh")
+                            .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                            .disabled(self.refreshing || self.ollama.is_err())
+                            .on_click(cx.listener(|s, _, w, c| s.refresh_models(w, c))),
+                    ),
+            )
+            .child(self.model_rows("", p, cx))
     }
 
     fn render_model_dropdown(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -900,7 +1056,8 @@ impl Kohami {
             .gap_2()
             .child(
                 Input::new(&self.model_query)
-                    .prefix(Icon::from(IconName::Search).small().text_color(p.muted))
+                    .h(px(40.))
+                    .prefix(Icon::from(IconName::Search).small().text_color(p.accent))
                     .aria_label("Search models")
                     .suffix(
                         icon(
@@ -925,12 +1082,12 @@ impl Kohami {
                             .px_2()
                             .py_1()
                     } else {
-                        self.model_rows(&value.trim().to_ascii_lowercase(), true, p, cx)
+                        self.model_rows(&value.trim().to_ascii_lowercase(), p, cx)
                     }),
             )
     }
 
-    fn model_rows(&self, query: &str, picker: bool, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn model_rows(&self, query: &str, p: Palette, cx: &mut Context<Self>) -> Div {
         if self.models.is_empty() {
             return sub("No local models installed", p).px_2().py_1();
         }
@@ -943,45 +1100,28 @@ impl Kohami {
         if models.peek().is_none() {
             return sub("No matching models", p).px_2().py_1();
         }
-        col()
-            .gap(px(if picker { 4. } else { 2. }))
-            .children(models.map(|model| {
-                let name = model.name.clone();
-                let checked = selected == Some(name.as_str());
-                let mut button = menu_row(SharedString::from(name.clone()));
-                if picker {
-                    button = button.selected(checked);
-                } else {
-                    button = button.h(px(32.)).px_2().py_0();
-                }
-                button
-                    .accessibility_label(name.clone())
-                    .aria_selected(checked)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .child(if picker {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .child(name.clone())
-                            } else {
-                                clipped(name.clone())
-                            })
-                            .when(picker || checked, |row| {
-                                row.child(div().w(px(16.)).flex_shrink_0().when(checked, |slot| {
-                                    slot.child(
-                                        Icon::from(IconName::Check).small().text_color(p.accent),
-                                    )
-                                }))
-                            }),
-                    )
-                    .on_click(
-                        cx.listener(move |s, _, w, c| s.select_model(Some(name.clone()), w, c)),
-                    )
-            }))
+        col().gap_1().children(models.map(|model| {
+            let name = model.name.clone();
+            let checked = selected == Some(name.as_str());
+            menu_row(SharedString::from(name.clone()), p.accent, cx)
+                .selected(checked)
+                .accessibility_label(name.clone())
+                .aria_selected(checked)
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(px(14.))
+                                .child(name.clone()),
+                        )
+                        .child(selection_mark(checked, p)),
+                )
+                .on_click(cx.listener(move |s, _, w, c| s.select_model(Some(name.clone()), w, c)))
+        }))
     }
 }
 
@@ -1014,10 +1154,11 @@ pub(super) fn setting(
         .justify_between()
         .flex_wrap()
         .gap_3()
-        .p_3()
+        .p_4()
         .child(
             col()
                 .flex_1()
+                .gap_1()
                 .min_w(px(140.))
                 .child(
                     div()

@@ -8,7 +8,7 @@ use crate::voice::{
     Pack, Playback, RvcTuning, Voice, speech_segments, worker::Worker,
 };
 use gpui_kit::component::{
-    Sizable,
+    Sizable, Theme,
     button::{Button, ButtonVariants},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,6 +20,13 @@ enum Mode {
     Dictation,
     Read(i64),
     Call,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DictationStatus<'a> {
+    Starting,
+    Recording(&'a Entity<Meter>),
+    Transcribing,
 }
 
 enum DictationInstall {
@@ -38,7 +45,7 @@ pub(super) struct Speech {
     dictation_offer: std::cell::OnceCell<Result<(u64, u64), String>>,
     live: Option<(Mode, CancellationToken)>,
     serial: u64,
-    dictate_stop: Option<CancellationToken>,
+    recording: Option<(CancellationToken, Entity<Meter>)>,
     call: Option<Call>,
     status: CallStatus,
     meter: Option<Entity<Meter>>,
@@ -55,7 +62,7 @@ impl Speech {
             dictation_offer: std::cell::OnceCell::new(),
             live: None,
             serial: 0,
-            dictate_stop: None,
+            recording: None,
             call: None,
             status: CallStatus::default(),
             meter: None,
@@ -77,14 +84,14 @@ impl Speech {
             .as_ref()
             .is_some_and(|(mode, _)| *mode == Mode::Dictation)
     }
-    pub(super) fn dictation_status(&self) -> Option<&'static str> {
+    pub(super) fn dictation_status(&self) -> Option<DictationStatus<'_>> {
         if !self.dictating() {
             return None;
         }
-        Some(match &self.dictate_stop {
-            None => "Starting voice input · Esc to cancel",
-            Some(stop) if stop.is_cancelled() => "Transcribing…",
-            Some(_) => "Dictating · Stop to insert text, Esc to discard",
+        Some(match &self.recording {
+            None => DictationStatus::Starting,
+            Some((stop, _)) if stop.is_cancelled() => DictationStatus::Transcribing,
+            Some((_, meter)) => DictationStatus::Recording(meter),
         })
     }
     pub(super) fn local_voice_offer(&self) -> Result<(u64, u64), &'static str> {
@@ -152,30 +159,33 @@ impl Speech {
     }
 }
 
-struct Meter {
+pub(super) struct Meter {
     rms: f32,
-    color: Hsla,
     reduced: bool,
 }
 impl Render for Meter {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let color = Theme::global(cx).link;
         let strength = if self.reduced {
             0.35
         } else {
-            (self.rms * 4.).clamp(0., 1.)
+            gpui_kit::base::motion::transition(
+                "voice-level",
+                (self.rms * 4.).clamp(0., 1.).sqrt(),
+                gpui_kit::base::motion::Transition::new(Duration::from_millis(100)),
+                window,
+                cx,
+            )
         };
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .h(px(24.))
-            .children([0.45, 0.85, 1., 0.6].map(|height| {
+        div().flex().items_center().gap(px(3.)).h(px(24.)).children(
+            [0.4, 0.75, 1., 0.65, 0.35].map(|height| {
                 div()
-                    .w(px(4.))
+                    .w(px(3.))
                     .h(px(4. + height * strength * 18.))
                     .rounded(px(2.))
-                    .bg(self.color)
-            }))
+                    .bg(color)
+            }),
+        )
     }
 }
 
@@ -190,7 +200,7 @@ impl Kohami {
         if let Some(call) = self.speech.call.take() {
             call.end();
         }
-        self.speech.dictate_stop = None;
+        self.speech.recording = None;
         self.speech.status = CallStatus::default();
         self.speech.serial += 1;
     }

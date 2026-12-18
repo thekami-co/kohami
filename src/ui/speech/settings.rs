@@ -30,8 +30,9 @@ where
     let value = format(current);
     let weak = cx.weak_entity();
     Button::new(id)
-        .ghost()
         .small()
+        .h(px(34.))
+        .px_3()
         .accessibility_label(format!("{label}: {value}"))
         .child(
             div()
@@ -113,8 +114,9 @@ impl Kohami {
             .to_owned();
         let weak = cx.weak_entity();
         Button::new("assistant-voice-selector")
-            .ghost()
             .small()
+            .h(px(34.))
+            .px_3()
             .accessibility_label(format!("Assistant voice: {name}"))
             .tooltip(name.clone())
             .child(
@@ -268,14 +270,8 @@ impl Kohami {
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.muted)
-                    .child("Voice & audio"),
-            )
+            .gap_4()
+            .child(crate::ui::render::heading("Voice & audio"))
             .when(self.updates.updating_voice(), |body| {
                 body.child(
                     Button::new("manage-voice-update")
@@ -365,16 +361,7 @@ impl Kohami {
                         p,
                         "Speak replies",
                         "Automatically read completed replies aloud on this device. Calls always speak.",
-                        Button::new("speak-replies")
-                            .ghost()
-                            .small()
-                            .label(if spoken { "On" } else { "Off" })
-                            .accessibility_label(if spoken {
-                                "Speak replies: On"
-                            } else {
-                                "Speak replies: Off"
-                            })
-                            .toggled(spoken)
+                        crate::ui::render::toggle("speak-replies", "Speak replies", spoken, p)
                             .on_click(cx.listener(|s, _, w, c| {
                                 s.save_settings(|s| s.speak_replies = !s.speak_replies, w, c)
                             })),

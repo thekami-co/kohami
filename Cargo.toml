@@ -11,7 +11,7 @@ cap-std = "4"
 cap-fs-ext = "4"
 directories = "6"
 futures = "0.3"
-gpui-kit = { version = "=1.0.0", features = ["tree-sitter", "tree-sitter-rust", "tree-sitter-python", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-go", "tree-sitter-sql", "tree-sitter-html", "tree-sitter-css"] }
+gpui-kit = { version = "=1.0.0", features = ["tree-sitter", "tree-sitter-rust", "tree-sitter-python", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-go", "tree-sitter-sql", "tree-sitter-html", "tree-sitter-css"] }
 gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 html-escape = "0.2"
@@ -53,9 +53,14 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 transcribe-cpp = { version = "=0.6.0", features = ["metal"] }
 
+[build-dependencies]
+embed-resource = "3"
+
 # Cargo 1.100 changed OUT_DIR. Take the DLL copy fix without changing
 # the Session::builder API used by supertonic3-tts.
 [patch.crates-io]
+# Prefer Fontconfig's emoji family before monochrome symbol fallbacks on Linux.
+cosmic-text = { path = "vendor/cosmic-text" }
 ort-sys = { git = "https://github.com/pykeio/ort", rev = "eed56816088613b24f8d1a5bf9ae0fd43d8d6a70" }
 
 [profile.release]

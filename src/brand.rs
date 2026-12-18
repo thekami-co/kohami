@@ -89,6 +89,7 @@ fn split_layer<'a>(svg: &'a str, start: &str, end: &str) -> (&'a str, &'a str, &
 enum Artwork {
     WelcomeLight,
     WelcomeDark,
+    Flight,
     Pleat(Pleat, PleatLayer),
     Icon,
 }
@@ -98,6 +99,7 @@ impl Artwork {
         Cow::Borrowed(match self {
             Self::WelcomeLight => include_str!("../assets/brand/kohami-pleat-welcome.svg"),
             Self::WelcomeDark => include_str!("../assets/brand/kohami-pleat-welcome-dark.svg"),
+            Self::Flight => include_str!("../assets/brand/pleat-flight.svg"),
             Self::Icon => include_str!("../assets/brand/kohami-app-icon.svg"),
             Self::Pleat(pleat, PleatLayer::Whole) => pleat.svg(),
             Self::Pleat(pleat, layer) => {
@@ -152,6 +154,12 @@ impl Asset for BrandImage {
             Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(pixels))?)
         }
     }
+}
+
+pub(crate) fn paper_planes(mascot_size: f32) -> impl IntoElement {
+    // The illustration leaves a 120-unit square in the center for any Pleat pose.
+    let scale = mascot_size / 120.;
+    Artwork::Flight.image(390. * scale, 144. * scale)
 }
 
 pub(crate) fn welcome(page_id: i64, dark: bool, size: f32) -> impl IntoElement {

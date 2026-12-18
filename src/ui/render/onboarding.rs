@@ -266,7 +266,6 @@ impl Kohami {
             .gap_2()
             .child(
                 div()
-                    .font_family("Inter")
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(if split { 40. } else { 30. }))
                     .line_height(px(if split { 48. } else { 36. }))
@@ -699,7 +698,7 @@ fn setup_progress(step: SetupStep, p: Palette) -> Div {
                 "setup-step",
                 format!("Step {index} of {}", SetupStep::ALL.len()),
             )
-            .text_size(px(12.))
+            .text_size(px(13.))
             .text_color(p.muted),
         )
         .child(row().gap_3().children(SetupStep::ALL.map(|item| {
@@ -718,7 +717,7 @@ fn setup_progress(step: SetupStep, p: Palette) -> Div {
                 .child(
                     row()
                         .gap_1()
-                        .text_size(px(12.))
+                        .text_size(px(13.))
                         .text_color(if current { p.ink } else { p.muted })
                         .font_weight(if current {
                             FontWeight::SEMIBOLD
