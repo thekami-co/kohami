@@ -73,7 +73,7 @@ fn validate_checkpoint(checkpoint: &ParsedCheckpoint) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn build_model(checkpoint: &ParsedCheckpoint) -> Result<Model> {
+pub(crate) fn build_models(checkpoint: &ParsedCheckpoint) -> Result<(Model, Model, usize)> {
     validate_checkpoint(checkpoint)?;
 
     let config = &checkpoint.config;
@@ -141,8 +141,29 @@ pub(crate) fn build_model(checkpoint: &ParsedCheckpoint) -> Result<Model> {
     let z = flow::build_residual_coupling_block(&mut b, config, &z_p, &enc.x_mask, &g)?;
     let z_masked = b.binary_new("Mul", &z, &enc.x_mask, "z_masked");
 
-    // ---- decoder -----------------------------------------------------------
-    let audio = decoder::build_decoder(&mut b, config, &z_masked, &g, use_f0)?;
+    // Attention, flow, random excitation and cumulative phase must span the
+    // full utterance window. Only the local convolutions can be tiled.
+    decoder::build_conditioning(&mut b, config, &z_masked, &g, use_f0)?;
+    let channels = *b
+        .weight_shape("dec.conv_pre.weight")?
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("missing decoder channels"))?;
+    b.outputs.push(GraphBuilder::value_info(
+        "conditioning",
+        DataType::Float,
+        &[Fixed(1), Sym("phone_len"), Fixed(channels as i64)],
+    ));
+    if use_f0 {
+        b.outputs.push(GraphBuilder::value_info(
+            "source",
+            DataType::Float,
+            &[Fixed(1), Fixed(1), Sym("audio_len")],
+        ));
+    }
+    let conditioning = model(b, checkpoint, "RVC_Conditioning");
+    let mut b = GraphBuilder::new(&checkpoint.weights);
+    b.inputs.clone_from(&conditioning.graph.outputs);
+    let audio = decoder::build_decoder(&mut b, config, use_f0)?;
 
     // ---- outputs -----------------------------------------------------------
     b.outputs.push(GraphBuilder::value_info(
@@ -154,23 +175,28 @@ pub(crate) fn build_model(checkpoint: &ParsedCheckpoint) -> Result<Model> {
         b.unary("Identity", &audio, "audio");
     }
 
+    let context = decoder::context(config, &b, use_f0)?;
+    Ok((conditioning, model(b, checkpoint, "RVC_Decoder"), context))
+}
+
+fn model(b: GraphBuilder<'_>, checkpoint: &ParsedCheckpoint, name: &str) -> Model {
     let metadata = serde_json::json!({
-        "f0": use_f0,
-        "samplingRate": config.sr,
+        "f0": checkpoint.use_f0,
+        "samplingRate": checkpoint.config.sr,
         "version": checkpoint.version.as_str(),
     });
-    Ok(Model {
+    Model {
         ir_version: 8,
         opset_version: 20,
         producer_name: "vc-convert".to_owned(),
         producer_version: env!("CARGO_PKG_VERSION").to_owned(),
         metadata_props: vec![("metadata".to_owned(), metadata.to_string())],
         graph: Graph {
-            name: "RVC_Synthesizer".to_owned(),
+            name: name.to_owned(),
             nodes: b.nodes,
             inputs: b.inputs,
             outputs: b.outputs,
             initializers: b.initializers,
         },
-    })
+    }
 }

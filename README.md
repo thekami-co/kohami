@@ -23,21 +23,100 @@
 2. **Install and start [Ollama](https://ollama.com/download).** It runs the AI model on your computer.
 3. **Open Kohami and pick a model.** Use a model you already have, or let Kohami download Qwen3 1.7B (about 1.4 GB). You can add voice during setup or later in Settings.
 
-## What you can do
+## Chatting with Kohami
 
-- **Chat locally.** Ask questions, brainstorm, or pick up an earlier conversation. Kohami saves your chat history on this device.
-- **Read and copy code.** Markdown code blocks tagged with a supported language (like `python`, `rust`, or `tsx`) use syntax colors that match your theme.
-- **Search the web without an API key.** Ask naturally, such as “Can you verify that against an official source?” Your local model drafts a query for you to review. You can enable model-suggested searches or skip query review in Settings → Web search.
-- **Talk instead of typing.** Download voice input (549 MB) or spoken replies (145 MB) in Settings. Install both for calls. Both work offline without Python, a dedicated GPU, or a custom voice.
-- **Choose a theme.** Kohami Light and Dark use Pleat’s colors. New profiles follow your device’s appearance. Pick a fixed theme in Settings → Appearance.
-- **Make your assistant yours.** Give it a name, add a picture, and tell it how to respond.
+Kohami saves your chats on this computer, so you can pick up where you left off. You can give your assistant a name and a picture, and tell it how you’d like it to respond.
 
-Kohami is still in early development. We’re working on more fun stuff
+If an answer sounds off, try asking “Can you verify that against an official source?” Your local model writes a search query for you to review before it goes out to the web. You don’t need an API key. In **Settings → Web search**, you can let the model suggest searches or skip the review step.
 
-Voice input uses [NVIDIA Parakeet TDT 0.6B V3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), [converted to GGUF and quantized to Q5_K_M by Handy](https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+You can copy code straight from a reply. When a Markdown code block has a language tag like `python`, `rust`, or `tsx`, Kohami highlights the code to match your theme.
+
+Kohami follows your system theme by default. To stick with Kohami Light or Dark, pick one in **Settings → Appearance**. Both use Pleat’s colors.
+
+## Talking to Kohami
+
+In **Settings → Voice & audio**, download voice input (549 MB) to talk instead of typing, or spoken replies (145 MB) to hear answers out loud. For calls, install both.
+
+Once you’ve downloaded the packs, voice works offline. You don’t need Python, a dedicated GPU, or a custom voice.
+
+<details>
+<summary>Use a custom voice</summary>
+
+1. In **Settings → Voice & audio**, open the RVC model folder.
+2. Make a subfolder for each voice. Put the WebUI `.pth` file there, along with its matching `.index` file if you have one. Kohami supports Flat and IVF-Flat indexes. Only use models you trust.
+3. Select the voice in Kohami and install custom voice support (417 MB).
+
+The first time you use a voice, Kohami converts it and saves a copy for next time. Your original files stay untouched. If you have an older GPU pack, you’ll need to update the model once. You don’t need to download a GPU runtime.
+
+</details>
+
+<details>
+<summary>Check whether Kohami used your GPU</summary>
+
+After you use a voice feature, open **Settings → Voice & audio → Last voice processing**. Check each feature separately. A mixed result means the CPU did some of the work.
+
+Kohami tries the GPU first and falls back to the CPU. Integrated GPUs work with compatible drivers. Voice input uses Vulkan on Linux and Windows. Spoken replies and custom voices use WebGPU on Linux and DirectML on Windows.
+
+</details>
+
+<details>
+<summary>Voice models and licenses</summary>
+
+Voice input uses [NVIDIA Parakeet TDT 0.6B V3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Handy](https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf) converted the model to GGUF and quantized it to Q5_K_M.
 
 Spoken replies use [Supertonic 3](https://huggingface.co/supertone-oss-archive/supertonic-3) with [sherpa-onnx INT8 weights](https://huggingface.co/SayedShaun/supertonic-3-sherpa-onnx-int8) for the vector estimator and vocoder (BigScience Open RAIL-M).
 
-**Custom voices:** In Voice & audio, open the RVC model folder. Put each trusted WebUI `.pth` and its optional matching Flat or IVF-Flat `.index` in their own subfolder. Select the voice and install voice support. [Supertonic 3](https://huggingface.co/supertone-oss-archive/supertonic-3) reads replies locally; [ContentVec](https://github.com/shirohata/rvc-embedders-onnx) and [RMVPE](https://huggingface.co/Scicom-intl/rmvpe-onnx) convert the audio on CPU. The first use converts and caches the voice without modifying your files. Older GPU packs need a one-time model update; no Python or GPU runtime download is needed.
+Kohami uses [ContentVec](https://github.com/shirohata/rvc-embedders-onnx) and [RMVPE](https://huggingface.co/Scicom-intl/rmvpe-onnx) to convert audio locally for custom voices.
 
-Found a bug? [Open a GitHub issue](https://github.com/thekami-co/kohami/issues). For pricing or purchase questions, [ask in TheKami Discord](https://www.thekami.tech/discord).
+</details>
+
+<details>
+<summary>Benchmark voice performance</summary>
+
+The benchmark runs offline with synthetic speech. It won’t turn on your microphone, play sound, download models, or upload results.
+
+Install the voice packs you want to test. The benchmark skips missing packs. To test RVC, select a custom voice too.
+
+Close Kohami, then run the command for your setup from a folder you can write to.
+
+Linux:
+
+```bash
+./Kohami.AppImage --benchmark
+```
+
+Windows (PowerShell):
+
+```powershell
+Start-Process .\Kohami.exe -ArgumentList '--benchmark' -NoNewWindow -Wait
+```
+
+From source:
+
+```bash
+cargo run --locked --bin kohami -- --benchmark
+```
+
+By default, `--benchmark` prints a comparison table and saves a timestamped `kohami-benchmark-*.json` report. Use `--benchmark results.json` to choose the filename. Kohami won’t overwrite an existing report.
+
+To pipe the JSON to another command without saving a file, use `--benchmark --json`:
+
+```bash
+./Kohami.AppImage --benchmark --json | jq '.voice.rvc.warm'
+```
+
+Before you share a report, check the system and graphics driver details it contains. Kohami leaves out conversations, recordings, transcripts, and paths to custom voices.
+
+How to read the results:
+
+- **Cold and warm runs**: Both use the same phrase. The report lists model loading time and RVC conversion time separately.
+- **Real-time factor**: A value below 1 means Kohami processed the audio faster than it would take to play it.
+- **Frame times**: Compare how long it takes to render a frame offscreen with and without voice processing. This measures competition for resources, not desktop frame rate. The graphics test and voice workers may use different GPUs if you have more than one.
+- **Memory**: Kohami samples each worker separately. A `null` means the counter was unavailable, not that the worker used no memory.
+- **Speech consistency**: This compares duration, volume, and energy over time. It can’t tell you how good a voice sounds.
+
+</details>
+
+## Bugs and questions
+
+Kohami is still in early development. If something breaks, [open a GitHub issue](https://github.com/thekami-co/kohami/issues). For pricing or purchase questions, [ask in TheKami Discord](https://www.thekami.tech/discord).

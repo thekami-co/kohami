@@ -406,6 +406,7 @@ impl Kohami {
             speech: speech::Speech::new(),
             updates: updates::Updates::default(),
         };
+        state.watch_voice_compute(window, cx);
         state.apply_theme(window, cx);
         state.open_store(window, cx);
         state.scan_skills(window, cx);

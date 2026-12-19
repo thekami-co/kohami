@@ -262,6 +262,31 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// The offline benchmark needs only the selected voice, never chat contents
+/// or migrations. A fresh profile may not have a database yet.
+pub(crate) fn selected_voice(dir: &Path) -> Result<Option<(String, RvcTuning)>> {
+    let path = dir.join("kohami.sqlite3");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(c.query_row(
+        "SELECT rvc_model, pitch, index_mix FROM settings JOIN rvc_tuning USING (id)
+         WHERE settings.id = 1 AND rvc_model IS NOT NULL",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                RvcTuning {
+                    pitch: row.get(1)?,
+                    index_mix: row.get(2)?,
+                },
+            ))
+        },
+    )
+    .optional()?)
+}
+
 fn read_settings(c: &Connection) -> Result<Settings> {
     Ok(c.query_row(
         "SELECT name, system_prompt, theme, font, reduced_motion, model, last_page_id,

@@ -4,8 +4,8 @@ mod settings;
 
 use super::*;
 use crate::voice::{
-    Call, CallEvent, CallPhase, CallStatus, CustomVoice, Dictation, InstallProgress, InstallStage,
-    Pack, Playback, RvcTuning, Voice, speech_segments, worker::Worker,
+    Call, CallEvent, CallPhase, CallStatus, ComputeStatus, CustomVoice, Dictation, InstallProgress,
+    InstallStage, Pack, Playback, RvcTuning, Voice, speech_segments, worker::Worker,
 };
 use gpui_kit::component::{
     Sizable, Theme,
@@ -14,6 +14,27 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 
 type AssistantVoice = (Voice, Option<(CustomVoice, RvcTuning)>);
+
+impl Kohami {
+    pub(super) fn watch_voice_compute(&self, window: &Window, cx: &mut Context<Self>) {
+        let Some(service) = &self.speech.service else {
+            return;
+        };
+        let mut updates = service.subscribe_compute();
+        cx.spawn_in(window, async move |weak, cx| {
+            while updates.changed().await.is_ok() {
+                let snapshot = updates.borrow_and_update().clone();
+                let _ = cx.update(|_, cx| {
+                    weak.update(cx, |state, cx| {
+                        state.speech.compute = snapshot;
+                        cx.notify();
+                    })
+                });
+            }
+        })
+        .detach();
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -42,6 +63,7 @@ enum DictationInstall {
 
 pub(super) struct Speech {
     pub(super) service: Option<Voice>,
+    compute: ComputeStatus,
     dictation_offer: std::cell::OnceCell<Result<(u64, u64), String>>,
     live: Option<(Mode, CancellationToken)>,
     serial: u64,
@@ -59,6 +81,7 @@ impl Speech {
         let service = store::data_dir().ok().map(Voice::new);
         Self {
             service,
+            compute: ComputeStatus::default(),
             dictation_offer: std::cell::OnceCell::new(),
             live: None,
             serial: 0,

@@ -61,6 +61,7 @@ fn main() -> anyhow::Result<()> {
     {
         Some(voice::dictation::WORKER_ARG) => return voice::dictation::serve(),
         Some(voice::worker::SPEECH_ARG) => return voice::worker::serve(),
+        Some("--benchmark") => return voice::benchmark::run(std::env::args_os().skip(2)),
         _ => {}
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()

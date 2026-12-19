@@ -85,6 +85,9 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff
+        with:
+          version: 1.4.370.0
       - name: Compile Kohami with native voice support
         env:
           TRANSCRIBE_CMAKE_ARGS: -DTRANSCRIBE_X86_CONSERVATIVE=ON
@@ -98,8 +101,14 @@ jobs:
         name: Package Windows per-user installer
         run: |
           New-Item -ItemType Directory -Path dist
+          $imports = dumpbin /dependents target\release\kohami.exe
+          if ($LASTEXITCODE -or ($imports -match 'vulkan-1.dll')) { throw 'Unexpected startup dependencies' }
+          if (!(Test-Path target\release\DirectML.dll)) { throw 'Missing DirectML.dll' }
+          dumpbin /dependents target\release\DirectML.dll
           $crt = Get-Item "$env:VCToolsRedistDir\x64\Microsoft.VC*.CRT" | Select-Object -First 1
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DRedist=$($crt.FullName)" "/DReleaseTag=$env:RELEASE_TAG" packaging/kohami.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Get-Item dist/Kohami-Setup.exe).Length
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.os }}

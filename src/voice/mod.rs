@@ -1,7 +1,10 @@
 pub mod audio;
+pub(crate) mod benchmark;
 pub mod call;
+mod compute;
 pub(crate) mod dictation;
 mod install;
+pub(crate) mod library;
 mod rvc;
 mod speech;
 mod supertonic;
@@ -9,6 +12,7 @@ pub mod worker;
 
 pub use audio::{Dictation, Playback};
 pub use call::{Call, CallEvent, CallPhase, CallStatus};
+pub(crate) use compute::{Compute, ComputeStatus};
 pub use install::{InstallProgress, InstallStage, Pack, Voice};
 pub(crate) use speech::speech_segments;
 pub use worker::CustomVoice;

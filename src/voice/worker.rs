@@ -1,8 +1,11 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -10,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    process::Command,
-    sync::mpsc,
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{mpsc, watch},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -19,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 use super::{
     RvcTuning,
     audio::{MAX_SAMPLES, Playback, RATE},
+    compute::{self, Compute, ComputeReport, ComputeStatus, Sessions, Stage},
+    rvc::Conversion,
+    supertonic::Supertonic,
 };
 
 pub(super) const MAX_HEADER: usize = 1024 * 1024;
@@ -66,47 +72,69 @@ pub(super) fn validate_path(path: &Path, extension: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn session_builder() -> ort::Result<ort::session::builder::SessionBuilder> {
-    // Only one model runs at once. Do not let idle pools contend with local chat.
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    Ok(ort::session::Session::builder()?
-        .with_intra_threads(threads)?
-        .with_intra_op_spinning(false)?)
-}
-
-pub(super) fn session(path: &Path) -> Result<ort::session::Session> {
-    session_builder()?.commit_from_file(path).with_context(|| {
-        format!(
-            "Could not load {}. Repair voice in Settings.",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        )
-    })
-}
-
 struct Speech {
-    base: super::supertonic::Supertonic,
-    conversion: Option<super::rvc::Conversion>,
+    config: WorkerConfig,
+    base: Stage<Supertonic>,
+    conversion: Option<Stage<Conversion>>,
+}
+
+impl WorkerConfig {
+    fn conversion(&self, sessions: &mut Sessions) -> Result<Option<Conversion>> {
+        match self {
+            Self::Supertonic { .. } => Ok(None),
+            Self::Rvc { assets, custom, .. } => Conversion::load(assets, custom.clone(), sessions),
+        }
+    }
 }
 
 impl Speech {
     fn load(config: WorkerConfig) -> Result<Self> {
-        let base = super::supertonic::Supertonic::load(config.models())?;
-        let conversion = match config {
-            WorkerConfig::Supertonic { .. } => None,
-            WorkerConfig::Rvc { assets, custom, .. } => {
-                super::rvc::Conversion::load(&assets, custom)?
+        let auto = !compute::forced();
+        let custom_voice = matches!(
+            config,
+            WorkerConfig::Rvc {
+                custom: Some(_),
+                ..
             }
-        };
-        Ok(Self { base, conversion })
+        );
+        let mut output = Sessions::new(auto, custom_voice);
+        let base = Stage::new(Supertonic::load(config.models(), &mut output)?, output);
+        let mut rvc = Sessions::new(auto, custom_voice);
+        let conversion = config
+            .conversion(&mut rvc)?
+            .map(|model| Stage::new(model, rvc));
+        Ok(Self {
+            config,
+            base,
+            conversion,
+        })
     }
 
-    fn speak(&mut self, text: &str) -> Result<(u32, Vec<f32>)> {
+    fn speak(&mut self, text: &str, measure: bool) -> Result<(u32, Vec<f32>, Option<u64>)> {
         ensure!(text.len() <= MAX_HEADER / 8, "Speech segment is too long.");
-        let (rate, samples) = self.base.speak(text)?;
-        match &mut self.conversion {
-            Some(rvc) => rvc.convert(samples, rate),
-            None => Ok((rate, samples)),
-        }
+        let (rate, samples) = self.base.run(
+            "output",
+            |_| Ok(()),
+            |model| model.speak(text),
+            |sessions| Supertonic::load(self.config.models(), sessions),
+        )?;
+        let Some(rvc) = &mut self.conversion else {
+            return Ok((rate, samples, None));
+        };
+        let start = measure.then(Instant::now);
+        let samples = super::audio::resample_input(samples, rate)?;
+        let (rate, samples) = rvc.run(
+            "rvc",
+            Conversion::check,
+            |model| model.convert(&samples),
+            |sessions| {
+                self.config
+                    .conversion(sessions)?
+                    .context("Custom voice unavailable.")
+            },
+        )?;
+        let rvc_us = start.map(|t| t.elapsed().as_micros() as u64);
+        Ok((rate, samples, rvc_us))
     }
 }
 
@@ -122,6 +150,8 @@ enum SpeechRequest {
         id: u64,
         bytes: usize,
         text: String,
+        #[serde(default)]
+        measure: bool,
     },
 }
 
@@ -160,15 +190,32 @@ pub(crate) fn serve() -> Result<()> {
                     None
                 }),
             ),
-            SpeechRequest::Speak { id, bytes: 0, text } => {
+            SpeechRequest::Speak {
+                id,
+                bytes: 0,
+                text,
+                measure,
+            } => {
                 let worker = speech.as_mut().context("Voice not loaded")?;
-                (id, worker.speak(&text).map(Some))
+                (
+                    id,
+                    worker.speak(&text, measure).map(|(rate, samples, rvc_us)| {
+                        let report = ComputeReport::Speech {
+                            output: worker.base.sessions.device(),
+                            rvc: worker
+                                .conversion
+                                .as_ref()
+                                .map(|stage| stage.sessions.device()),
+                        };
+                        Some((rate, samples, report, rvc_us))
+                    }),
+                )
             }
             _ => bail!("Invalid speech request"),
         };
         let header = match result {
             Ok(None) => json!({"id": id, "op": "ready", "bytes": 0}),
-            Ok(Some((rate, samples))) => {
+            Ok(Some((rate, samples, report, rvc_us))) => {
                 ensure!(
                     (1..=MAX_AUDIO / 2).contains(&samples.len()),
                     "Invalid speech length"
@@ -180,7 +227,11 @@ pub(crate) fn serve() -> Result<()> {
                 for sample in samples {
                     output.write_all(&super::audio::pcm(sample).to_le_bytes())?;
                 }
-                json!({"id": id, "op": "done", "bytes": 0})
+                let mut done = json!({"id": id, "op": "done", "bytes": 0, "compute":report});
+                if let Some(us) = rvc_us {
+                    done["rvc_us"] = us.into();
+                }
+                done
             }
             Err(error) => {
                 let mut message = error.to_string();
@@ -198,6 +249,9 @@ pub(crate) fn serve() -> Result<()> {
 pub struct Worker(Arc<WorkerHandle>);
 
 struct WorkerHandle {
+    pid: Arc<AtomicU32>,
+    compute: watch::Sender<ComputeStatus>,
+    custom: Option<(CustomVoice, RvcTuning)>,
     tx: mpsc::Sender<Request>,
     stop: CancellationToken,
     exited: CancellationToken,
@@ -218,12 +272,12 @@ enum Op {
 }
 
 #[derive(Serialize)]
-struct RequestHeader {
+struct RequestHeader<'a> {
     id: u64,
     op: Op,
     bytes: usize,
     #[serde(flatten)]
-    fields: Value,
+    fields: &'a Value,
 }
 
 struct Request {
@@ -253,30 +307,127 @@ struct ResponseHeader {
     text: Option<String>,
     sample_rate: Option<u32>,
     message: Option<String>,
+    #[serde(default, deserialize_with = "present_report")]
+    compute: Option<ComputeReport>,
+    rvc_us: Option<u64>,
+}
+
+fn present_report<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ComputeReport>, D::Error> {
+    ComputeReport::deserialize(d).map(Some)
 }
 
 enum Response {
     Ready,
-    Transcript(String),
+    Transcript(String, Option<ComputeReport>),
     Audio { rate: u32, pcm: Vec<u8> },
-    Done,
+    Done(ComputeReport, Option<u64>),
     Error(String),
 }
 
+pub(super) struct MeasuredSpeech {
+    pub rate: u32,
+    pub pcm: Vec<u8>,
+    pub output: Compute,
+    pub rvc: Option<Compute>,
+    pub rvc_us: Option<u64>,
+}
+
+struct Process {
+    child: Child,
+    input: ChildStdin,
+    output: ChildStdout,
+}
+
+impl Process {
+    fn spawn(cmd: &mut Command) -> Result<Self> {
+        let mut child = cmd
+            .spawn()
+            .context("Could not start the private voice runtime. Repair voice and retry.")?;
+        let input = child
+            .stdin
+            .take()
+            .context("Voice worker stdin is unavailable")?;
+        let output = child
+            .stdout
+            .take()
+            .context("Voice worker stdout is unavailable")?;
+        Ok(Self {
+            child,
+            input,
+            output,
+        })
+    }
+
+    async fn stop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+
+    async fn reload(&mut self, fields: &Value) -> Result<()> {
+        write_request(&mut self.input, 0, Op::Load, fields, &[]).await?;
+        let (id, response) = timeout(DEADLINE, read_response(&mut self.output)).await??;
+        ensure!(id == 0, "Local voice returned a mismatched response.");
+        match response {
+            Response::Ready => Ok(()),
+            Response::Error(message) => bail!(message),
+            _ => bail!("Unexpected voice reload response."),
+        }
+    }
+}
+
+fn disconnected(error: &anyhow::Error) -> bool {
+    use std::io::{Error, ErrorKind};
+    error.is::<tokio::time::error::Elapsed>()
+        || error.downcast_ref::<Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+            )
+        })
+}
+
 impl Worker {
-    pub(crate) async fn launch(config: &WorkerConfig, cancel: &CancellationToken) -> Result<Self> {
+    pub(super) async fn launch(
+        config: &WorkerConfig,
+        cancel: &CancellationToken,
+        compute: &watch::Sender<ComputeStatus>,
+    ) -> Result<Self> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(SPEECH_ARG);
-        Self::launch_process(cmd, config.models(), json!({"config": config}), cancel).await
+        Self::launch_process(
+            cmd,
+            config.models(),
+            json!({"config": config}),
+            cancel,
+            !compute::forced(),
+            compute,
+            match config {
+                WorkerConfig::Rvc { custom, .. } => custom.clone(),
+                WorkerConfig::Supertonic { .. } => None,
+            },
+        )
+        .await
     }
 
     pub(super) async fn launch_dictation(
         models: &Path,
         cancel: &CancellationToken,
+        compute: &watch::Sender<ComputeStatus>,
     ) -> Result<Self> {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(super::dictation::WORKER_ARG);
-        Self::launch_process(cmd, models, json!({}), cancel).await
+        Self::launch_process(
+            cmd,
+            models,
+            json!({}),
+            cancel,
+            !compute::forced(),
+            compute,
+            None,
+        )
+        .await
     }
 
     async fn launch_process(
@@ -284,26 +435,27 @@ impl Worker {
         runtime: &Path,
         fields: Value,
         cancel: &CancellationToken,
+        mut auto: bool,
+        compute: &watch::Sender<ComputeStatus>,
+        custom: Option<(CustomVoice, RvcTuning)>,
     ) -> Result<Self> {
         ensure!(!cancel.is_cancelled(), "Voice operation cancelled.");
         cmd.current_dir(runtime)
+            .env_remove("GGML_BACKEND_PATH")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if compute::diagnostics() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        let mut child = cmd
-            .spawn()
-            .context("Could not start the private voice runtime. Repair voice and retry.")?;
-        let mut input = child
-            .stdin
-            .take()
-            .context("Voice worker stdin is unavailable")?;
-        let mut output = child
-            .stdout
-            .take()
-            .context("Voice worker stdout is unavailable")?;
+        let mut process = Process::spawn(&mut cmd)?;
+        let pid = Arc::new(AtomicU32::new(process.child.id().context("No worker PID")?));
+        let active_pid = pid.clone();
+        let load_fields = fields.clone();
         let (tx, mut rx) = mpsc::channel::<Request>(4);
         let stop = CancellationToken::new();
         let stopped = stop.clone();
@@ -321,24 +473,104 @@ impl Worker {
                     continue;
                 }
                 id = id.wrapping_add(1);
-                let responses = request.responses.clone();
+                let handle = async {
+                    let mut delivered = false;
+                    let result = exchange(
+                        id,
+                        &request,
+                        &mut process.input,
+                        &mut process.output,
+                        &mut delivered,
+                    )
+                    .await;
+                    let Err(error) = &result else { return result };
+                    if !disconnected(error) {
+                        return result;
+                    }
+                    if compute::diagnostics() {
+                        let stage = if load_fields.get("config").is_some() {
+                            "speech"
+                        } else {
+                            "dictation"
+                        };
+                        let reason = if error.is::<tokio::time::error::Elapsed>() {
+                            "deadline"
+                        } else {
+                            "worker_lost"
+                        };
+                        let provider = if auto { "auto" } else { "cpu" };
+                        eprintln!("stage={stage} provider={provider} reason={reason}");
+                    }
+                    if !auto
+                        || delivered
+                        || request.cancel.is_cancelled()
+                        || request.responses.is_closed()
+                    {
+                        return result;
+                    }
+                    auto = false;
+                    process.stop().await;
+                    ensure!(
+                        !stopped.is_cancelled()
+                            && !request.cancel.is_cancelled()
+                            && !request.responses.is_closed(),
+                        "Voice operation cancelled."
+                    );
+                    process = Process::spawn(cmd.env("KOHAMI_VOICE_CPU", "1"))?;
+                    active_pid.store(
+                        process.child.id().context("No worker PID")?,
+                        Ordering::Relaxed,
+                    );
+                    if !matches!(request.op, Op::Load) {
+                        process.reload(&load_fields).await?;
+                    }
+                    ensure!(
+                        !request.cancel.is_cancelled() && !request.responses.is_closed(),
+                        "Voice operation cancelled."
+                    );
+                    exchange(
+                        id,
+                        &request,
+                        &mut process.input,
+                        &mut process.output,
+                        &mut delivered,
+                    )
+                    .await
+                };
                 let status = tokio::select! {
                     biased;
                     _ = stopped.cancelled() => break,
-                    status = exchange(id, request, &mut input, &mut output) => status,
+                    // Drain even a muted turn. The call retains this worker for
+                    // the next turn, so its stream must stay on a frame boundary.
+                    status = handle => status,
                 };
-                if let Err(error) = status {
-                    let _ = responses.try_send(Err(error));
+                let failed = status.is_err();
+                let response = status.and_then(|r| match r {
+                    Response::Error(message) => Err(anyhow!(message)),
+                    response => Ok(response),
+                });
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => break,
+                    _ = request.cancel.cancelled() => (),
+                    _ = request.responses.send(response) => (),
+                }
+                if failed {
                     break;
                 }
             }
             drop(rx);
-            drop(input);
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            process.stop().await;
             signal_exit.cancel();
         });
-        let worker = Self(Arc::new(WorkerHandle { tx, stop, exited }));
+        let worker = Self(Arc::new(WorkerHandle {
+            pid,
+            tx,
+            stop,
+            exited,
+            compute: compute.clone(),
+            custom,
+        }));
         let load = async {
             let mut responses = worker.request(Op::Load, fields, Vec::new(), cancel).await?;
             worker.next(&mut responses, cancel).await
@@ -410,10 +642,53 @@ impl Worker {
         let mut rx = self
             .request(Op::Transcribe, json!({"sample_rate": RATE}), pcm, cancel)
             .await?;
-        let Response::Transcript(text) = self.next(&mut rx, cancel).await? else {
+        let Response::Transcript(text, report) = self.next(&mut rx, cancel).await? else {
             bail!("Voice worker omitted its transcript");
         };
+        if let Some(report) = report {
+            self.record(report, cancel);
+        }
         Ok(text)
+    }
+
+    fn record(&self, report: ComputeReport, cancel: &CancellationToken) {
+        self.0.compute.send_if_modified(|status| {
+            !cancel.is_cancelled()
+                && !self.0.stop.is_cancelled()
+                && status.record(report, self.0.custom.as_ref())
+        });
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.0.pid.load(Ordering::Relaxed)
+    }
+
+    pub(super) async fn measure_speech(
+        &self,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<MeasuredSpeech> {
+        let fields = json!({"text":text, "measure":true});
+        let mut rx = self.request(Op::Speak, fields, Vec::new(), cancel).await?;
+        let Response::Audio { rate, pcm } = self.next(&mut rx, cancel).await? else {
+            bail!("Missing benchmark audio");
+        };
+        let Response::Done(ComputeReport::Speech { output, rvc }, rvc_us) =
+            self.next(&mut rx, cancel).await?
+        else {
+            bail!("Missing benchmark results");
+        };
+        ensure!(
+            rvc.is_some() == self.0.custom.is_some() && rvc.is_some() == rvc_us.is_some(),
+            "Unexpected benchmark stage"
+        );
+        Ok(MeasuredSpeech {
+            rate,
+            pcm,
+            output,
+            rvc,
+            rvc_us,
+        })
     }
 
     pub async fn speak(
@@ -435,7 +710,14 @@ impl Worker {
         loop {
             match self.next(&mut rx, cancel).await {
                 Ok(Response::Audio { rate, pcm }) => playback.push(&pcm, rate, cancel).await?,
-                Ok(Response::Done) => return Ok(()),
+                Ok(Response::Done(report @ ComputeReport::Speech { rvc, .. }, None)) => {
+                    ensure!(
+                        rvc.is_some() == self.0.custom.is_some(),
+                        "Unexpected custom voice report."
+                    );
+                    self.record(report, cancel);
+                    return Ok(());
+                }
                 Ok(_) => bail!("Voice worker returned an unexpected speech response."),
                 Err(error) => {
                     if !cancel.is_cancelled() {
@@ -452,19 +734,13 @@ fn worker_stopped() -> anyhow::Error {
     anyhow!("Local voice stopped responding. Retry to start a fresh worker.")
 }
 
-async fn exchange(
-    id: u64,
-    request: Request,
+async fn write_request(
     input: &mut (impl AsyncWrite + Unpin),
-    output: &mut (impl AsyncRead + Unpin),
+    id: u64,
+    op: Op,
+    fields: &Value,
+    pcm: &[u8],
 ) -> Result<()> {
-    let Request {
-        op,
-        fields,
-        pcm,
-        cancel,
-        responses,
-    } = request;
     let header = serde_json::to_vec(&RequestHeader {
         id,
         op,
@@ -478,42 +754,49 @@ async fn exchange(
     timeout(DEADLINE, async {
         input.write_u32_le(header.len() as u32).await?;
         input.write_all(&header).await?;
-        input.write_all(&pcm).await?;
+        input.write_all(pcm).await?;
         input.flush().await
     })
     .await
-    .map_err(|_| worker_stopped())?
-    .context("Could not send to the local voice worker. Retry voice.")?;
-    drop(pcm);
+    .context("Local voice stopped responding.")?
+    .context("Could not send to the local voice worker. Retry voice.")
+}
+
+async fn exchange(
+    id: u64,
+    request: &Request,
+    input: &mut (impl AsyncWrite + Unpin),
+    output: &mut (impl AsyncRead + Unpin),
+    delivered: &mut bool,
+) -> Result<Response> {
+    write_request(input, id, request.op, &request.fields, &request.pcm).await?;
     loop {
         let (response_id, response) = timeout(DEADLINE, read_response(output))
             .await
-            .map_err(|_| worker_stopped())?
+            .context("Local voice stopped responding.")?
             .context("Could not read the local voice worker response. Retry voice.")?;
         ensure!(
             response_id == id,
             "Local voice returned a mismatched response. Retry voice."
         );
-        let ended = match (op, &response) {
-            (_, Response::Error(_))
-            | (Op::Load, Response::Ready)
-            | (Op::Transcribe, Response::Transcript(_))
-            | (Op::Speak, Response::Done) => true,
-            (Op::Speak, Response::Audio { .. }) => false,
-            _ => bail!("Local voice returned an unexpected response. Retry voice."),
-        };
-        if !cancel.is_cancelled() && !responses.is_closed() {
-            let result = match response {
-                Response::Error(message) => Err(anyhow!(message)),
-                response => Ok(response),
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => (),
-                _ = responses.send(result) => (),
+        match (request.op, &response) {
+            (_, Response::Error(_)) | (Op::Load, Response::Ready) => return Ok(response),
+            (Op::Transcribe, Response::Transcript(text, report))
+                if (request.pcm.len() > 512 && report.is_some())
+                    || (request.pcm.len() <= 512 && report.is_none() && text.is_empty()) =>
+            {
+                return Ok(response);
             }
-        }
-        if ended {
-            return Ok(());
+            (Op::Speak, Response::Done(..)) if *delivered => return Ok(response),
+            (Op::Speak, Response::Audio { .. }) => {
+                tokio::select! {
+                    biased;
+                    _ = request.cancel.cancelled() => (),
+                    _ = request.responses.send(Ok(response)) => (),
+                }
+                *delivered = true;
+            }
+            _ => bail!("Local voice returned an unexpected response. Retry voice."),
         }
     }
 }
@@ -533,23 +816,56 @@ async fn read_response(output: &mut (impl AsyncRead + Unpin)) -> Result<(u64, Re
         text,
         sample_rate,
         message,
+        compute,
+        rvc_us,
     } = serde_json::from_slice(&buffer)?;
+    ensure!(
+        rvc_us.is_none()
+            || matches!(
+                (&op, compute),
+                (
+                    ResponseOp::Done,
+                    Some(ComputeReport::Speech { rvc: Some(_), .. })
+                )
+            ),
+        "Unexpected voice conversion timing"
+    );
     ensure!(
         bytes <= MAX_AUDIO && bytes.is_multiple_of(2),
         "Invalid voice PCM length"
     );
-    let response = match (op, bytes, text, sample_rate, message) {
-        (ResponseOp::Audio, 1.., None, Some(rate @ 8_000..=192_000), None) => {
+    let speech_device = |device| !matches!(device, Compute::Vulkan | Compute::Metal);
+    let response = match (op, bytes, text, sample_rate, message, compute) {
+        (ResponseOp::Audio, 1.., None, Some(rate @ 8_000..=192_000), None, None) => {
             let mut pcm = vec![0; bytes];
             output.read_exact(&mut pcm).await?;
             Response::Audio { rate, pcm }
         }
-        (ResponseOp::Transcript, 0, Some(text), None, None) => Response::Transcript(text),
-        (ResponseOp::Error, 0, None, None, Some(message)) if message.len() <= 512 => {
+        (
+            ResponseOp::Transcript,
+            0,
+            Some(text),
+            None,
+            None,
+            report @ (None
+            | Some(ComputeReport::Dictation {
+                input: Compute::Cpu | Compute::CpuFallback | Compute::Vulkan | Compute::Metal,
+            })),
+        ) => Response::Transcript(text, report),
+        (ResponseOp::Error, 0, None, None, Some(message), None) if message.len() <= 512 => {
             Response::Error(message)
         }
-        (ResponseOp::Ready, 0, None, None, None) => Response::Ready,
-        (ResponseOp::Done, 0, None, None, None) => Response::Done,
+        (ResponseOp::Ready, 0, None, None, None, None) => Response::Ready,
+        (
+            ResponseOp::Done,
+            0,
+            None,
+            None,
+            None,
+            Some(report @ ComputeReport::Speech { output, rvc }),
+        ) if speech_device(output) && rvc.is_none_or(speech_device) => {
+            Response::Done(report, rvc_us)
+        }
         _ => bail!("Invalid local voice response fields"),
     };
     Ok((id, response))
@@ -558,6 +874,213 @@ async fn read_response(output: &mut (impl AsyncRead + Unpin)) -> Result<(u64, Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(header: Value) -> Vec<u8> {
+        let data = serde_json::to_vec(&header).unwrap();
+        [(data.len() as u32).to_le_bytes().as_slice(), &data].concat()
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_drains_to_the_next_response_without_audio() -> Result<()> {
+        let (responses, mut rx) = mpsc::channel(4);
+        let request = Request {
+            op: Op::Speak,
+            fields: json!({"text":"cancelled"}),
+            pcm: vec![],
+            cancel: CancellationToken::new(),
+            responses,
+        };
+        let mut bytes = frame(json!({"id":1,"op":"audio","bytes":2,"sample_rate":24000}));
+        bytes.extend([1, 0]);
+        bytes.extend(frame(
+            json!({"id":1,"op":"done","bytes":0,"compute":{"stage":"speech","output":"cpu"}}),
+        ));
+        bytes.extend(frame(json!({"id":2,"op":"ready","bytes":0})));
+        let mut input = bytes.as_slice();
+        request.cancel.cancel();
+        exchange(1, &request, &mut tokio::io::sink(), &mut input, &mut false).await?;
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            read_response(&mut input).await?,
+            (2, Response::Ready)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_disconnect_before_delivery_is_replayable() {
+        let (responses, mut rx) = mpsc::channel(4);
+        let request = Request {
+            op: Op::Speak,
+            fields: json!({"text":"hello"}),
+            pcm: vec![],
+            cancel: CancellationToken::new(),
+            responses,
+        };
+        let mut audio = frame(json!({"id":1,"op":"audio","bytes":2,"sample_rate":24000}));
+        audio.extend([1, 0]);
+        for (bytes, lost, sent) in [
+            (vec![], true, false),
+            (audio, true, true),
+            (frame(json!({"id":2,"op":"ready","bytes":0})), false, false),
+            (frame(json!({"id":1,"op":"done","bytes":0})), false, false),
+            (vec![0; 4], false, false),
+        ] {
+            let mut delivered = false;
+            let error = exchange(
+                1,
+                &request,
+                &mut tokio::io::sink(),
+                &mut bytes.as_slice(),
+                &mut delivered,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(disconnected(&error), lost);
+            assert_eq!(delivered, sent);
+            assert_eq!(rx.try_recv().is_ok(), sent);
+        }
+        let bytes = frame(json!({"id":1,"op":"error","bytes":0,"message":"model"}));
+        assert!(matches!(
+            exchange(
+                1,
+                &request,
+                &mut tokio::io::sink(),
+                &mut bytes.as_slice(),
+                &mut false
+            )
+            .await,
+            Ok(Response::Error(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crashed_worker_reloads_once_and_replays_original_pcm() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        for (file, id) in [("ready", 1), ("reload", 0)] {
+            std::fs::write(
+                path.join(file),
+                frame(json!({"op":"ready","id":id,"bytes":0})),
+            )?;
+        }
+        for id in [2, 3] {
+            std::fs::write(
+                path.join(format!("reply{id}")),
+                frame(
+                    json!({"op":"transcript","id":id,"text":"ok","bytes":0,"compute":{"stage":"dictation","input":"cpu_fallback"}}),
+                ),
+            )?;
+        }
+        let mut cmd = Command::new("sh");
+        cmd.env_remove("KOHAMI_VOICE_CPU").arg("-ec").arg(
+            r#"
+            read_frame() {
+                n=$(dd bs=1 count=4 2>/dev/null | od -An -tu4 | tr -d ' ')
+                dd bs=1 count=$n 2>/dev/null >header
+            }
+            read_frame
+            if [ "${KOHAMI_VOICE_CPU:-}" != 1 ]; then
+                cat ready
+                read_frame
+                dd bs=1 count=600 2>/dev/null >original
+                exit 1
+            fi
+            cat reload
+            read_frame
+            dd bs=1 count=600 2>/dev/null | cmp - original
+            cat reply2
+            read_frame
+            dd bs=1 count=600 2>/dev/null >/dev/null
+            cat reply3
+        "#,
+        );
+        let cancel = CancellationToken::new();
+        let (compute, mut status) = watch::channel(ComputeStatus::default());
+        let worker =
+            Worker::launch_process(cmd, path, json!({}), &cancel, true, &compute, None).await?;
+        assert!(!status.has_changed()?);
+        for i in 0..2 {
+            assert_eq!(worker.transcribe(vec![17; 300], &cancel).await?, "ok");
+            assert_eq!(status.has_changed()?, i == 0);
+            assert_eq!(status.borrow_and_update().input, Some(Compute::CpuFallback));
+        }
+        cancel.cancel();
+        worker.record(
+            ComputeReport::Dictation {
+                input: Compute::Vulkan,
+            },
+            &cancel,
+        );
+        assert!(!status.has_changed()?);
+        assert_eq!(std::fs::read(path.join("original"))?, [17, 0].repeat(300));
+        worker.shutdown().await;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crash_after_audio_never_replays_the_segment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        std::fs::write(
+            path.join("ready"),
+            frame(json!({"op":"ready","id":1,"bytes":0})),
+        )?;
+        let mut audio = frame(json!({"op":"audio","id":2,"bytes":2,"sample_rate":24000}));
+        audio.extend([42, 0]);
+        std::fs::write(path.join("audio"), audio)?;
+        let mut cmd = Command::new("sh");
+        cmd.env_remove("KOHAMI_VOICE_CPU").arg("-ec").arg(
+            r#"
+            if [ "${KOHAMI_VOICE_CPU:-}" = 1 ]; then touch replayed; exit 1; fi
+            for response in ready audio; do
+                n=$(dd bs=1 count=4 2>/dev/null | od -An -tu4 | tr -d ' ')
+                dd bs=1 count=$n 2>/dev/null >/dev/null
+                cat "$response"
+            done
+            exit 1
+            "#,
+        );
+        let cancel = CancellationToken::new();
+        let (compute, status) = watch::channel(ComputeStatus::default());
+        let worker =
+            Worker::launch_process(cmd, path, json!({}), &cancel, true, &compute, None).await?;
+        let mut rx = worker
+            .request(Op::Speak, json!({"text":"test"}), vec![], &cancel)
+            .await?;
+        assert!(matches!(rx.recv().await, Some(Ok(Response::Audio { pcm, .. })) if pcm == [42, 0]));
+        assert!(matches!(rx.recv().await, Some(Err(_))));
+        worker.shutdown().await;
+        assert!(!path.join("replayed").exists());
+        assert!(!status.has_changed()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_misplaced_or_invalid_compute() {
+        let input = json!({"stage":"dictation","input":"vulkan"});
+        for header in [
+            json!({"id":1,"op":"ready","bytes":0,"compute":input}),
+            json!({"id":1,"op":"audio","bytes":2,"sample_rate":16000,"compute":input}),
+            json!({"id":1,"op":"error","bytes":0,"message":"error","compute":input}),
+            json!({"id":1,"op":"done","bytes":0,"compute":input}),
+            json!({"id":1,"op":"done","bytes":0}),
+            json!({"id":1,"op":"transcript","bytes":0,"text":"ok","compute":{"stage":"speech","output":"cpu"}}),
+            json!({"id":1,"op":"transcript","bytes":0,"text":"ok","compute":{"stage":"dictation","input":"direct_ml"}}),
+            json!({"id":1,"op":"done","bytes":0,"compute":{"stage":"speech","output":"metal"}}),
+            json!({"id":1,"op":"done","bytes":0,"compute":{"stage":"speech","output":"cpu","path":"x"}}),
+            json!({"id":1,"op":"ready","bytes":0,"compute":null}),
+            json!({"id":1,"op":"ready","bytes":0,"rvc_us":100}),
+            json!({"id":1,"op":"done","bytes":0,"compute":{"stage":"speech","output":"cpu"},"rvc_us":100}),
+        ] {
+            let data = frame(header);
+            let err = read_response(&mut data.as_slice()).await.err().unwrap();
+            assert!(!disconnected(&err));
+        }
+    }
 
     #[tokio::test]
     async fn rejects_audio_without_rate_before_reading_payload() {
@@ -576,7 +1099,7 @@ mod tests {
                 b"\x11\x80".as_slice(),
             ),
             (
-                br#"{"id":9,"op":"done","bytes":0}"#.as_slice(),
+                br#"{"id":9,"op":"done","bytes":0,"compute":{"stage":"speech","output":"web_gpu_cpu"}}"#.as_slice(),
                 b"".as_slice(),
             ),
         ] {
@@ -591,7 +1114,16 @@ mod tests {
         ));
         assert!(matches!(
             read_response(&mut input).await.unwrap(),
-            (9, Response::Done)
+            (
+                9,
+                Response::Done(
+                    ComputeReport::Speech {
+                        output: Compute::WebGpuCpu,
+                        rvc: None
+                    },
+                    None
+                )
+            )
         ));
         assert!(input.is_empty());
     }

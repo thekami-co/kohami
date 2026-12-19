@@ -17,12 +17,39 @@ use rand::Rng;
 use rand_distr::StandardNormal;
 
 use self::{checkpoint::Checkpoint, retrieval::Retrieval};
-use super::{CustomVoice, RvcTuning, audio, worker};
+use super::{
+    CustomVoice, RvcTuning, audio,
+    compute::{Inference, Sessions},
+    worker,
+};
 
 const HOP: usize = audio::RATE as usize / 100;
 const CONTEXT: usize = 32;
 const WINDOW: usize = 800;
+const GPU_WINDOW: usize = 200;
 const OVERLAP: usize = 4;
+
+// Each frame is 10 ms. Put the 40 ms crossfade in the quietest part of the
+// last 320 ms, keeping both windows aligned to ContentVec's 20 ms stride.
+fn window_end(samples: &[f32], start: usize, frames: usize, tiled: bool) -> usize {
+    let limit = start + GPU_WINDOW;
+    if !tiled || limit >= frames {
+        return frames;
+    }
+    let mut end = limit;
+    let mut quietest = f32::INFINITY;
+    for (i, region) in samples[(limit - CONTEXT) * HOP..limit * HOP]
+        .rchunks_exact(OVERLAP * HOP)
+        .enumerate()
+    {
+        let energy = region.iter().map(|x| x * x).sum::<f32>();
+        if energy < quietest {
+            quietest = energy;
+            end = limit - i * OVERLAP;
+        }
+    }
+    end
+}
 
 struct Source {
     path: PathBuf,
@@ -60,14 +87,21 @@ impl Source {
 pub(super) struct Conversion {
     encoder: Session,
     pitch: Option<Session>,
-    generator: Session,
+    conditioning: Session,
+    decoder: Decoder,
     checkpoint: Checkpoint,
     semitones: i8,
     model: Source,
     retrieval: Option<(Source, Retrieval)>,
 }
 
-fn contentvec(assets: &Path) -> Result<Session> {
+struct Decoder {
+    session: Session,
+    hop: usize,
+    tiled: bool,
+}
+
+fn contentvec(assets: &Path, sessions: &mut Sessions) -> Result<Session> {
     let mut archive = zip::ZipArchive::new(File::open(assets.join("contentvec.zip"))?)?;
     let model = archive.by_name("model.onnx")?;
     let size = usize::try_from(model.size())?;
@@ -78,20 +112,21 @@ fn contentvec(assets: &Path) -> Result<Session> {
     let mut graph = Vec::with_capacity(size);
     model.take(size as u64 + 1).read_to_end(&mut graph)?;
     ensure!(graph.len() == size, "Invalid ContentVec model size.");
-    Ok(worker::session_builder()?.commit_from_memory(&graph)?)
+    sessions.memory(&graph)
 }
 
 impl Conversion {
     pub(super) fn load(
         assets: &Path,
         custom: Option<(CustomVoice, RvcTuning)>,
+        sessions: &mut Sessions,
     ) -> Result<Option<Self>> {
-        let encoder = contentvec(assets)
+        let encoder = contentvec(assets, sessions)
             .context("Could not load ContentVec. Repair voice support in Settings.")?;
         let pitch_path = assets.join("rmvpe.onnx");
         let Some((voice, tuning)) = custom else {
             // Installation validates both shared graphs before publishing the receipt.
-            worker::session(&pitch_path)?;
+            sessions.file(&pitch_path)?;
             return Ok(None);
         };
         ensure!(
@@ -104,11 +139,13 @@ impl Conversion {
             .cache_dir()
             .join("kohami/rvc");
         let checkpoint = checkpoint::import(&model.path, &cache)?;
-        let generator = worker::session(&checkpoint.path)
+        let conditioning = sessions.file(&checkpoint.conditioning())?;
+        let generator = sessions
+            .file(&checkpoint.path)
             .context("Could not load this RVC voice. Choose a compatible WebUI checkpoint.")?;
         let pitch = checkpoint
             .pitch
-            .then(|| worker::session(&pitch_path))
+            .then(|| sessions.file(&pitch_path))
             .transpose()?;
         let retrieval = if let Some(path) = voice.index.filter(|_| tuning.index_mix > 0) {
             let source = Source::open(path, "index")?;
@@ -120,7 +157,12 @@ impl Conversion {
         Ok(Some(Self {
             encoder,
             pitch,
-            generator,
+            conditioning,
+            decoder: Decoder {
+                session: generator,
+                hop: checkpoint.rate as usize / 100,
+                tiled: sessions.gpu && checkpoint.decoder_context <= CONTEXT,
+            },
             checkpoint,
             semitones: tuning.pitch,
             model,
@@ -128,12 +170,15 @@ impl Conversion {
         }))
     }
 
-    pub(super) fn convert(&mut self, samples: Vec<f32>, rate: u32) -> Result<(u32, Vec<f32>)> {
+    pub(super) fn check(&self) -> Result<()> {
         self.model.check()?;
         if let Some((index, _)) = &self.retrieval {
             index.check()?;
         }
-        let samples = audio::resample_input(samples, rate)?;
+        Ok(())
+    }
+
+    pub(super) fn convert(&mut self, samples: &[f32]) -> Result<(u32, Vec<f32>)> {
         let frames = samples.len().div_ceil(HOP);
         let out_hop = self.checkpoint.rate as usize / 100;
         let mut result = Vec::with_capacity(frames * out_hop);
@@ -160,7 +205,7 @@ impl Conversion {
         }
         ensure!(
             !result.is_empty() && result.iter().all(|s| s.is_finite()),
-            "The custom voice produced invalid audio."
+            Inference("The custom voice produced invalid audio.")
         );
         Ok((self.checkpoint.rate, result))
     }
@@ -172,9 +217,14 @@ impl Conversion {
             .pitch
             .as_mut()
             .map(|model| -> Result<_> {
-                let output = model.run(ort::inputs![&*wave])?;
+                let output = model
+                    .run(ort::inputs![&*wave])
+                    .context(Inference("Pitch inference failed."))?;
                 let (_, bins) = output[0].try_extract_tensor::<f32>()?;
-                ensure!(bins.len() >= frames * 360, "Incomplete pitch estimate.");
+                ensure!(
+                    bins.len() >= frames * 360 && bins.iter().all(|x| x.is_finite()),
+                    Inference("Invalid pitch estimate.")
+                );
                 Ok(bins
                     .as_chunks::<360>()
                     .0
@@ -184,15 +234,18 @@ impl Conversion {
                     .collect::<Vec<_>>())
             })
             .transpose()?;
-        let mut units = self.encoder.run(ort::inputs![wave])?;
+        let mut units = self
+            .encoder
+            .run(ort::inputs![wave])
+            .context(Inference("ContentVec inference failed."))?;
         let name = if width == 256 { "unit9" } else { "unit12" };
         let (_, features) = units
             .get_mut(name)
             .context("Incompatible ContentVec model.")?
             .try_extract_tensor_mut::<f32>()?;
         ensure!(
-            features.len() >= frames.div_ceil(2) * width,
-            "Incomplete voice features."
+            features.len() >= frames.div_ceil(2) * width && features.iter().all(|x| x.is_finite()),
+            Inference("Invalid voice features.")
         );
         let mut phone = Vec::with_capacity(frames * width);
         for (i, feature) in features
@@ -248,21 +301,89 @@ impl Conversion {
                 Tensor::from_array(([1, frames], hz))?.into(),
             ));
         }
-        let output = self.generator.run(inputs)?;
-        let (_, samples) = output[0].try_extract_tensor::<f32>()?;
-        let hop = self.checkpoint.rate as usize / 100;
-        let center = samples
-            .get(CONTEXT * hop..(frames - CONTEXT) * hop)
-            .context("Incomplete custom voice output.")?;
-        let overlap = result.len().min(OVERLAP * hop);
-        let begin = result.len() - overlap;
-        for (i, old) in result[begin..].iter_mut().enumerate() {
-            let weight = i as f32 / overlap as f32;
-            *old += (center[i] - *old) * weight;
-        }
-        result.extend_from_slice(&center[overlap..]);
-        Ok(())
+        let output = self
+            .conditioning
+            .run(inputs)
+            .context(Inference("Custom voice conditioning failed."))?;
+        let (_, features) = output[0].try_extract_tensor::<f32>()?;
+        let source = if self.checkpoint.pitch {
+            Some(output[1].try_extract_tensor::<f32>()?.1)
+        } else {
+            None
+        };
+        self.decoder.decode(
+            &audio[CONTEXT * HOP..(frames - CONTEXT) * HOP],
+            features,
+            source,
+            result,
+        )
     }
+}
+
+impl Decoder {
+    // All tiles borrow the same pitch phase, random excitation and attention
+    // result. Restarting any of them at a join changes the voice.
+    fn decode(
+        &mut self,
+        audio: &[f32],
+        features: &[f32],
+        source: Option<&[f32]>,
+        result: &mut Vec<f32>,
+    ) -> Result<()> {
+        let hop = self.hop;
+        let center = audio.len() / HOP;
+        let frames = center + 2 * CONTEXT;
+        ensure!(
+            !features.is_empty() && features.len().is_multiple_of(frames),
+            Inference("Invalid custom voice conditioning.")
+        );
+        ensure!(
+            source.is_none_or(|wave| wave.len() == frames * hop),
+            Inference("Incomplete custom voice source.")
+        );
+        let width = features.len() / frames;
+        let mut start = 0;
+        loop {
+            let end = window_end(audio, start, center, self.tiled);
+            let padded = end + 2 * CONTEXT;
+            let mut inputs = ort::inputs![
+                "conditioning" => TensorRef::from_array_view((
+                    [1, padded - start, width],
+                    &features[start * width..padded * width],
+                ))?,
+            ];
+            if let Some(source) = source {
+                let wave = &source[start * hop..padded * hop];
+                inputs.push((
+                    "source".into(),
+                    TensorRef::from_array_view(([1, 1, wave.len()], wave))?.into(),
+                ));
+            }
+            let decoded = self
+                .session
+                .run(inputs)
+                .context(Inference("Custom voice inference failed."))?;
+            let (_, samples) = decoded[0].try_extract_tensor::<f32>()?;
+            let samples = samples
+                .get(CONTEXT * hop..(padded - start - CONTEXT) * hop)
+                .context(Inference("Incomplete custom voice output."))?;
+            append_window(result, samples, hop);
+            if end == center {
+                return Ok(());
+            }
+            start = end - OVERLAP;
+        }
+    }
+}
+
+fn append_window(result: &mut Vec<f32>, center: &[f32], hop: usize) {
+    let overlap = result.len().min(OVERLAP * hop);
+    let begin = result.len() - overlap;
+    for (i, old) in result[begin..].iter_mut().enumerate() {
+        let weight = i as f32 / overlap as f32;
+        *old += (center[i] - *old) * weight;
+    }
+    result.extend_from_slice(&center[overlap..]);
 }
 
 // RMVPE salience bins start at 1997.38 cents above 10 Hz, 20 cents apart.
@@ -295,6 +416,75 @@ fn pitch_bin(hz: f32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_crossfade_avoids_a_voiced_boundary() {
+        let mut samples = vec![0.5; 3 * audio::RATE as usize];
+        samples[180 * HOP..184 * HOP].fill(0.0);
+        let frames = samples.len() / HOP;
+        let end = window_end(&samples, 0, frames, true);
+        assert_eq!(end - OVERLAP..end, 180..184);
+        assert_eq!(window_end(&samples, end - OVERLAP, frames, true), frames);
+        assert_eq!(window_end(&samples, 0, frames, false), frames);
+    }
+
+    #[test]
+    fn gpu_windows_cover_partial_frames_without_losing_the_tail() {
+        for frames in [1, 199, 200, 201, 396, 397, 800, 801] {
+            let samples = vec![0.0; (frames - 1) * HOP + 1];
+            let signal: Vec<_> = (0..frames).map(|i| i as f32).collect();
+            let mut joined = Vec::new();
+            let mut start = 0;
+            loop {
+                let end = window_end(&samples, start, frames, true);
+                assert!(end > joined.len() && end - start <= 200);
+                append_window(&mut joined, &signal[start..end], 1);
+                if end == frames {
+                    break;
+                }
+                start = end - OVERLAP;
+            }
+            assert_eq!(joined, signal);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires RVC_MODEL"]
+    fn tiled_decoder_matches_full_waveform() -> Result<()> {
+        let model = PathBuf::from(std::env::var_os("RVC_MODEL").unwrap());
+        let cache = tempfile::tempdir()?;
+        let checkpoint = checkpoint::import(&model, cache.path())?;
+        let mut sessions = Sessions::new(!crate::voice::compute::forced(), true);
+        let session = sessions.file(&checkpoint.path)?;
+        let width = session.inputs()[0].dtype().tensor_shape().unwrap()[2] as usize;
+        let mut decoder = Decoder {
+            session,
+            hop: checkpoint.rate as usize / 100,
+            tiled: false,
+        };
+        let center = GPU_WINDOW + 37;
+        let frames = center + 2 * CONTEXT;
+        let audio = vec![0.0; center * HOP];
+        let signal =
+            |n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 * 0.17).sin() * 0.1).collect() };
+        let features = signal(frames * width);
+        let source = checkpoint.pitch.then(|| signal(frames * decoder.hop));
+        let mut full = Vec::new();
+        decoder.decode(&audio, &features, source.as_deref(), &mut full)?;
+        let mut tiled = Vec::new();
+        decoder.tiled = true;
+        decoder.decode(&audio, &features, source.as_deref(), &mut tiled)?;
+        assert_eq!(tiled.len(), center * decoder.hop);
+        assert_eq!(full.len(), tiled.len());
+        for (a, b) in full.iter().zip(tiled) {
+            assert!(
+                (a - b).abs() < 1.0 / 32768.0,
+                "decoder mismatch: {a} vs {b}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn octave_shift_keeps_unvoiced_frames_silent_and_bins_in_range() {
         let mut bins = [0.; 360];

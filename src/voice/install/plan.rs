@@ -324,6 +324,22 @@ mod tests {
     }
 
     #[test]
+    fn fresh_input_and_output_offers_exclude_conversion() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        for (target, key) in [
+            (Target::Dictation, DICTATION),
+            (Target::Speech(Pack::Supertonic), SUPERTONIC),
+        ] {
+            let plan = Plan::prepare(profile.path(), target, &CancellationToken::new())?;
+            assert!(!plan.rvc);
+            assert!(
+                matches!(plan.models.as_slice(), [(pack, files)] if *pack == key && files.iter().all(|f| !RVC_FILES.iter().any(|name| f.path == Path::new(name))))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rvc_shares_supertonic_and_repairs_a_missing_base_version() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let root = profile.path().join("voice");
@@ -331,6 +347,7 @@ mod tests {
         let both = reopen().offer(Pack::Rvc)?.download_bytes;
         let base = reopen().offer(Pack::Supertonic)?.download_bytes;
         let assets = rvc_sources()?.iter().map(|a| a.source.bytes).sum::<u64>();
+        assert_eq!(assets, 416_869_826);
         assert_eq!(both, base + assets);
 
         let cancel = CancellationToken::new();

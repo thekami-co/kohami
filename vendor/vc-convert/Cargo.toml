@@ -1,6 +1,6 @@
 [package]
 name = "vc-convert"
-version = "0.5.5-kohami.1"
+version = "0.5.5-kohami.2"
 edition = "2021"
 license = "MIT"
 publish = false

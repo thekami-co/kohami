@@ -5,13 +5,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(super) fn model_folder() -> io::Result<PathBuf> {
+pub(crate) fn model_folder() -> io::Result<PathBuf> {
     BaseDirs::new()
         .map(|dirs| dirs.config_dir().join("kohami").join("RVC model"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No user configuration folder"))
 }
 
-pub(super) fn create_model_folder() -> io::Result<PathBuf> {
+pub(crate) fn create_model_folder() -> io::Result<PathBuf> {
     let root = model_folder()?;
     fs::create_dir_all(&root)?;
     canonical_root(&root)?;
@@ -68,7 +68,7 @@ fn inspect_voice(canonical_root: &Path, folder: &Path) -> Option<CustomVoice> {
     })
 }
 
-pub(super) fn discover(root: &Path) -> io::Result<Vec<(String, CustomVoice)>> {
+pub(crate) fn discover(root: &Path) -> io::Result<Vec<(String, CustomVoice)>> {
     let canonical = match canonical_root(root) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -91,7 +91,7 @@ pub(super) fn discover(root: &Path) -> io::Result<Vec<(String, CustomVoice)>> {
     Ok(voices)
 }
 
-pub(super) fn resolve(root: &Path, model: &Path) -> Option<CustomVoice> {
+pub(crate) fn resolve(root: &Path, model: &Path) -> Option<CustomVoice> {
     let mut parts = model.strip_prefix(root).ok()?.components();
     let (Some(Component::Normal(folder)), Some(Component::Normal(_)), None) =
         (parts.next(), parts.next(), parts.next())

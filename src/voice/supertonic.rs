@@ -6,7 +6,7 @@ use supertonic3_tts::{
     helper::{LANG_AGNOSTIC, Style, TextToSpeech, UnicodeProcessor, load_cfgs, max_chunk_length},
 };
 
-use super::worker::session;
+use super::compute::{Inference, Sessions};
 
 pub(super) struct Supertonic {
     tts: TextToSpeech,
@@ -14,7 +14,7 @@ pub(super) struct Supertonic {
 }
 
 impl Supertonic {
-    pub(super) fn load(models: &Path) -> Result<Self> {
+    pub(super) fn load(models: &Path, sessions: &mut Sessions) -> Result<Self> {
         let onnx = models.join("onnx");
         let voice = fs::read(models.join("voice_styles/F1.json"))
             .context("Could not read the Supertonic F1 voice.")?;
@@ -22,10 +22,10 @@ impl Supertonic {
         let tts = TextToSpeech::new(
             load_cfgs(&onnx)?,
             UnicodeProcessor::new(onnx.join("unicode_indexer.json"))?,
-            session(&onnx.join("duration_predictor.onnx"))?,
-            session(&onnx.join("text_encoder.onnx"))?,
-            session(&onnx.join("vector_estimator.onnx"))?,
-            session(&onnx.join("vocoder.onnx"))?,
+            sessions.file(&onnx.join("duration_predictor.onnx"))?,
+            sessions.file(&onnx.join("text_encoder.onnx"))?,
+            sessions.file(&onnx.join("vector_estimator.onnx"))?,
+            sessions.file(&onnx.join("vocoder.onnx"))?,
         );
         Ok(Self { tts, style })
     }
@@ -38,15 +38,21 @@ impl Supertonic {
         let mut samples = Vec::new();
         while !remaining.is_empty() {
             let (chunk, rest) = split_chunk(remaining);
-            let (audio, _) = self.tts.infer_single(
-                chunk,
-                LANG_AGNOSTIC,
-                &self.style,
-                DEFAULT_VOICE_QUALITY,
-                SPEED,
-                None,
-            )?;
-            ensure!(!audio.is_empty(), "Supertonic produced no audio.");
+            let (audio, _) = self
+                .tts
+                .infer_single(
+                    chunk,
+                    LANG_AGNOSTIC,
+                    &self.style,
+                    DEFAULT_VOICE_QUALITY,
+                    SPEED,
+                    None,
+                )
+                .context(Inference("Supertonic inference failed."))?;
+            ensure!(
+                !audio.is_empty(),
+                Inference("Supertonic produced no audio.")
+            );
             if samples.is_empty() {
                 samples = audio;
             } else {
@@ -59,7 +65,10 @@ impl Supertonic {
         }
         ensure!(!samples.is_empty(), "No text to speak.");
         for sample in &mut samples {
-            ensure!(sample.is_finite(), "Supertonic produced invalid audio.");
+            ensure!(
+                sample.is_finite(),
+                Inference("Supertonic produced invalid audio.")
+            );
             *sample = sample.clamp(-1.0, 1.0);
         }
         Ok((rate, samples))

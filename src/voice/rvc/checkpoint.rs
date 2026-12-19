@@ -18,6 +18,13 @@ pub(super) struct Checkpoint {
     pub(super) width: usize,
     pub(super) pitch: bool,
     pub(super) channels: usize,
+    pub(super) decoder_context: usize,
+}
+
+impl Checkpoint {
+    pub(super) fn conditioning(&self) -> PathBuf {
+        self.path.with_extension("conditioning.onnx")
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -69,9 +76,12 @@ pub(super) fn import(model: &Path, cache: &Path) -> Result<Checkpoint> {
         width: graph.width,
         pitch: graph.pitch,
         channels: graph.channels,
+        decoder_context: graph.decoder_context,
     };
     let digest = entry_hash(&key, &checkpoint)?
-        .chain_update(&graph.bytes)
+        .chain_update((graph.conditioning.len() as u64).to_le_bytes())
+        .chain_update(&graph.conditioning)
+        .chain_update(&graph.decoder)
         .finalize();
     let entry = Entry {
         checkpoint,
@@ -82,7 +92,8 @@ pub(super) fn import(model: &Path, cache: &Path) -> Result<Checkpoint> {
     // files; a crash, truncation or mismatched pair becomes a cache miss.
     fs::create_dir_all(cache).context("Could not create the RVC cache")?;
     let path = &entry.checkpoint.path;
-    publish(cache, path, &graph.bytes)?;
+    publish(cache, &entry.checkpoint.conditioning(), &graph.conditioning)?;
+    publish(cache, path, &graph.decoder)?;
     publish(
         cache,
         &path.with_extension("json"),
@@ -104,12 +115,20 @@ fn cached(path: &Path, key: &[u8]) -> Option<Checkpoint> {
         return None;
     }
     let mut entry: Entry = serde_json::from_slice(&fs::read(manifest).ok()?).ok()?;
-    let mut hash = entry_hash(key, &entry.checkpoint).ok()?;
+    entry.checkpoint.path = path.to_owned();
+    let conditioning = entry.checkpoint.conditioning();
+    let metadata = conditioning.symlink_metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut hash = entry_hash(key, &entry.checkpoint)
+        .ok()?
+        .chain_update(metadata.len().to_le_bytes());
+    io::copy(&mut File::open(conditioning).ok()?, &mut hash).ok()?;
     io::copy(&mut File::open(path).ok()?, &mut hash).ok()?;
     if format!("{:x}", hash.finalize()) != entry.sha256 {
         return None;
     }
-    entry.checkpoint.path = path.to_owned();
     Some(entry.checkpoint)
 }
 

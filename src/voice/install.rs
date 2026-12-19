@@ -19,7 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    RvcTuning,
+    ComputeStatus, RvcTuning,
     worker::{CustomVoice, Worker, WorkerConfig},
 };
 
@@ -208,6 +208,7 @@ struct Inner {
     install: Mutex<()>,
     worker: Mutex<Option<(WorkerConfig, Worker)>>,
     dictation_worker: Mutex<Option<Worker>>,
+    compute: watch::Sender<ComputeStatus>,
 }
 
 impl Voice {
@@ -231,7 +232,12 @@ impl Voice {
             install: Mutex::new(()),
             worker: Mutex::new(None),
             dictation_worker: Mutex::new(None),
+            compute: watch::Sender::default(),
         }))
+    }
+
+    pub(crate) fn subscribe_compute(&self) -> watch::Receiver<ComputeStatus> {
+        self.0.compute.subscribe()
     }
 
     pub fn ready(&self, pack: Pack) -> bool {
@@ -292,7 +298,7 @@ impl Voice {
         let models =
             tokio::task::spawn_blocking(move || Installed::load(&root)?.models(&root, DICTATION))
                 .await??;
-        let worker = Worker::launch_dictation(&models, cancel).await?;
+        let worker = Worker::launch_dictation(&models, cancel, &self.0.compute).await?;
         *cached = Some(worker.clone());
         Ok(worker)
     }
@@ -379,11 +385,14 @@ impl Voice {
         }
         if plan.supertonic || plan.rvc {
             let config = speech_config(root, &plan.installed, plan.rvc, None)?;
-            Worker::launch(&config, &cancel).await?.shutdown().await;
+            Worker::launch(&config, &cancel, &self.0.compute)
+                .await?
+                .shutdown()
+                .await;
         }
         let worker = if plan.dictation {
             let models = plan.installed.models(root, DICTATION)?;
-            Some(Worker::launch_dictation(&models, &cancel).await?)
+            Some(Worker::launch_dictation(&models, &cancel, &self.0.compute).await?)
         } else {
             None
         };
@@ -408,6 +417,9 @@ impl Voice {
         if plan.rvc {
             self.0.rvc.store(true, Ordering::Release);
         }
+        self.0
+            .compute
+            .send_if_modified(|s| s.clear(plan.dictation, plan.supertonic, plan.rvc));
         download.report(InstallStage::Installed, received);
         Ok(())
     }
@@ -445,7 +457,7 @@ impl Voice {
         if let Some((_, previous)) = cached.take() {
             previous.shutdown().await;
         }
-        let worker = Worker::launch(&config, cancel).await?;
+        let worker = Worker::launch(&config, cancel, &self.0.compute).await?;
         *cached = Some((config, worker.clone()));
         Ok(worker)
     }

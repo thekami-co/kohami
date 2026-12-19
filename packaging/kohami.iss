@@ -40,6 +40,9 @@ ClickFinish=
 
 [Files]
 Source: "..\target\release\kohami.exe"; DestDir: "{app}"; Flags: ignoreversion
+#include "..\target\release\transcribe.iss"
+Source: "..\voice\transcribe.LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\voice\transcribe.THIRD-PARTY-LICENSES"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\target\release\DirectML.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\vendor\vc-convert\LICENSE"; DestDir: "{app}\licenses"; DestName: "vc-convert.txt"; Flags: ignoreversion
 Source: "..\voice\vocal-model.LICENSE"; DestDir: "{app}\licenses"; DestName: "vocal-model.txt"; Flags: ignoreversion

@@ -11,15 +11,40 @@ use crate::checkpoint::RvcConfig;
 
 use super::{nsf, weight_norm, GraphBuilder};
 
+/// Trace the decoder's receptive field back to 10 ms frames. Include the
+/// longest parallel residual branch, transpose padding and NSF source halo.
+pub(crate) fn context(config: &RvcConfig, b: &GraphBuilder<'_>, use_f0: bool) -> Result<usize> {
+    let residual = config
+        .resblock_kernel_sizes
+        .iter()
+        .zip(&config.resblock_dilation_sizes)
+        .map(|(&k, ds)| ds.iter().map(|d| (k - 1) * (d + 1) / 2).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let mut radius = 3; // final seven-tap convolution
+    let mut stride = 1;
+    for i in (0..config.upsample_rates.len()).rev() {
+        let rate = config.upsample_rates[i];
+        let mut pad = (config.upsample_kernel_sizes[i] - rate).div_ceil(2);
+        if use_f0 {
+            let kernel = b.weight_shape(&format!("dec.noise_convs.{i}.weight"))?[2];
+            pad = pad.max((kernel - stride).div_ceil(2 * stride));
+        }
+        radius = (radius + residual + pad).div_ceil(rate);
+        stride *= rate;
+    }
+    Ok(radius)
+}
+
 /// Both variants share the generator. Only F0 checkpoints condition each
 /// upsample stage with a strided convolution of the NSF source.
-pub(crate) fn build_decoder(
+pub(crate) fn build_conditioning(
     b: &mut GraphBuilder<'_>,
     config: &RvcConfig,
     input: &str,
     g: &str,
     use_f0: bool,
-) -> Result<String> {
+) -> Result<()> {
     let prefix = "dec.";
     let source = use_f0
         .then(|| nsf::build_source_module(b, config.frame_hop(), config.sr))
@@ -42,6 +67,22 @@ pub(crate) fn build_decoder(
         x = b.binary_new("Add", &x, &g_cond, "nsf_x_cond");
     }
 
+    // Frame-major so windows can borrow contiguous slices without repacking.
+    b.transpose(&x, "conditioning", vec![0, 2, 1]);
+    if let Some(source) = source {
+        b.unary("Identity", &source, "source");
+    }
+    Ok(())
+}
+
+pub(crate) fn build_decoder(
+    b: &mut GraphBuilder<'_>,
+    config: &RvcConfig,
+    use_f0: bool,
+) -> Result<String> {
+    let prefix = "dec.";
+    let mut x = b.unique("nsf_x");
+    b.transpose("conditioning", &x, vec![0, 2, 1]);
     let num_upsamples = config.upsample_rates.len();
     let num_kernels = config.resblock_kernel_sizes.len();
 
@@ -82,7 +123,7 @@ pub(crate) fn build_decoder(
         // is the product of the remaining upsample rates so the source (at
         // audio rate) lands on this stage's time resolution.
         let noise_conv_weight = format!("{prefix}noise_convs.{i}.weight");
-        if let Some(source_name) = &source {
+        if use_f0 {
             let noise_w = b.add_weight(&noise_conv_weight)?;
             let noise_b = if b.has_weight(&format!("{prefix}noise_convs.{i}.bias")) {
                 Some(b.add_weight(&format!("{prefix}noise_convs.{i}.bias"))?)
@@ -100,7 +141,7 @@ pub(crate) fn build_decoder(
                 / 2;
             let source_conv = b.unique("nsf_source_conv");
             b.conv1d(
-                source_name,
+                "source",
                 &noise_w,
                 noise_b.as_deref(),
                 &source_conv,

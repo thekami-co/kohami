@@ -3,10 +3,13 @@ use std::io::{self, BufRead, Read, Write};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
-use transcribe_cpp::{Backend, DeviceType, Model, ModelOptions, RunOptions, Session};
+use transcribe_cpp::{
+    Backend, BackendMask, DeviceType, Error, Model, ModelOptions, RunOptions, Session,
+};
 
 use super::{
     audio::{MAX_SAMPLES, RATE},
+    compute::{self, Compute, ComputeReport},
     worker::MAX_HEADER,
 };
 
@@ -38,9 +41,33 @@ fn open(backend: Backend) -> transcribe_cpp::Result<Session> {
     .session()
 }
 
-fn transcribe(session: &mut Session, pcm: &[u8]) -> transcribe_cpp::Result<String> {
+fn device(kind: &str, ty: DeviceType) -> Compute {
+    match (ty, kind) {
+        (DeviceType::Gpu | DeviceType::Igpu, "vulkan") => Compute::Vulkan,
+        (DeviceType::Gpu | DeviceType::Igpu, "metal") => Compute::Metal,
+        _ if cfg!(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(
+                target_arch = "x86_64",
+                any(target_os = "linux", target_os = "windows")
+            )
+        )) || compute::forced() =>
+        {
+            Compute::CpuFallback
+        }
+        _ => Compute::Cpu,
+    }
+}
+
+fn transcribe(
+    slot: &mut Option<Session>,
+    pcm: &[u8],
+) -> transcribe_cpp::Result<(String, Option<Compute>)> {
+    let session = slot
+        .as_mut()
+        .ok_or_else(|| Error::InvalidArgument("No model".into()))?;
     if pcm.len() <= 512 {
-        return Ok(String::new());
+        return Ok((String::new(), None));
     }
     let samples: Vec<_> = pcm
         .as_chunks::<2>()
@@ -50,20 +77,65 @@ fn transcribe(session: &mut Session, pcm: &[u8]) -> transcribe_cpp::Result<Strin
         .collect();
     let options = RunOptions::default();
     let result = match session.run(&samples, &options) {
-        Err(_) if session.model().device()?.device_type != DeviceType::Cpu => {
-            // Retry this same recording on CPU and keep that session for later turns.
-            *session = open(Backend::Cpu)?;
-            session.run(&samples, &options)?
+        Err(Error::Backend(_) | Error::OutOfMemory(_) | Error::Other(_))
+            if matches!(
+                session.model().device()?.device_type,
+                DeviceType::Gpu | DeviceType::Igpu
+            ) =>
+        {
+            if compute::diagnostics() {
+                eprintln!("stage=dictation provider=auto reason=runtime");
+            }
+            drop(slot.take());
+            slot.insert(open(Backend::Cpu)?).run(&samples, &options)?
         }
         other => other?,
     };
-    Ok(result.text)
+    let actual = slot
+        .as_ref()
+        .expect("successful session")
+        .model()
+        .device()?;
+    Ok((result.text, Some(device(&actual.kind, actual.device_type))))
 }
 
 // The parent starts this process in the verified model directory. Only framed
 // requests cross stdin; no paths, plugins or download URLs come from the wire.
 pub(crate) fn serve() -> Result<()> {
     transcribe_cpp::disable_logging();
+    let forced = compute::forced();
+    if forced {
+        transcribe_cpp::init_backends_with(
+            None::<&std::path::Path>,
+            BackendMask::for_backend(Backend::Cpu),
+        )?;
+    } else if std::env::var_os("GGML_BACKEND_PATH").is_some() {
+        // ggml honors this extra path even when passed an explicit search directory.
+        transcribe_cpp::init_backends_with(
+            None::<&std::path::Path>,
+            BackendMask::CPU | BackendMask::VULKAN | BackendMask::METAL,
+        )?;
+    } else {
+        transcribe_cpp::init_backends_default()?;
+    }
+    if compute::diagnostics() {
+        let reason = if forced {
+            "forced_cpu"
+        } else if transcribe_cpp::devices()
+            .iter()
+            .any(|d| matches!(d.device_type, DeviceType::Gpu | DeviceType::Igpu))
+        {
+            "adapter"
+        } else {
+            "no_adapter"
+        };
+        let provider = if cfg!(target_os = "macos") {
+            "metal"
+        } else {
+            "vulkan"
+        };
+        eprintln!("stage=dictation provider={provider} reason={reason}");
+    }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut session = None;
@@ -80,13 +152,22 @@ pub(crate) fn serve() -> Result<()> {
         input.read_exact(&mut buffer)?;
         let response = match serde_json::from_slice::<Request>(&buffer)? {
             Request::Load { id, bytes: 0 } if session.is_none() => {
-                let model = open(Backend::Auto).or_else(|error| {
-                    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                        open(Backend::Cpu)
-                    } else {
-                        Err(error)
-                    }
-                });
+                let model = if forced {
+                    open(Backend::Cpu)
+                } else {
+                    open(Backend::Auto).or_else(|error| match error {
+                        Error::Backend(_) | Error::OutOfMemory(_) => {
+                            if compute::diagnostics() {
+                                eprintln!("stage=dictation provider=auto reason=load");
+                            }
+                            open(Backend::Cpu)
+                        }
+                        _ if cfg!(all(target_os = "macos", target_arch = "aarch64")) => {
+                            open(Backend::Cpu)
+                        }
+                        _ => Err(error),
+                    })
+                };
                 match model {
                     Ok(loaded) => {
                         session = Some(loaded);
@@ -103,9 +184,14 @@ pub(crate) fn serve() -> Result<()> {
             } if bytes <= MAX_SAMPLES * 2 && bytes.is_multiple_of(2) => {
                 buffer.resize(bytes, 0);
                 input.read_exact(&mut buffer)?;
-                match session.as_mut().map(|s| transcribe(s, &buffer)) {
-                    Some(Ok(text)) => {
-                        json!({"id": id, "op": "transcript", "bytes": 0, "text": text.trim()})
+                match transcribe(&mut session, &buffer) {
+                    Ok((text, input)) => {
+                        let mut header =
+                            json!({"id": id, "op": "transcript", "bytes": 0, "text": text.trim()});
+                        if let Some(input) = input {
+                            header["compute"] = json!(ComputeReport::Dictation { input });
+                        }
+                        header
                     }
                     _ => json!({"id": id, "op": "error", "bytes": 0,
                         "message": "Couldn’t transcribe this recording. Try again."}),
@@ -119,4 +205,21 @@ pub(crate) fn serve() -> Result<()> {
         output.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrated_and_discrete_input_are_both_accelerated() {
+        for ty in [DeviceType::Gpu, DeviceType::Igpu] {
+            assert_eq!(device("vulkan", ty), Compute::Vulkan);
+            assert_eq!(device("metal", ty), Compute::Metal);
+        }
+        assert!(matches!(
+            device("vulkan", DeviceType::Cpu),
+            Compute::Cpu | Compute::CpuFallback
+        ));
+    }
 }

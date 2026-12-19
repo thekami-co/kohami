@@ -18,7 +18,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_PTH_BYTES: u64 = 512 * 1024 * 1024;
 
 pub struct Conversion {
-    pub bytes: Vec<u8>,
+    pub conditioning: Vec<u8>,
+    pub decoder: Vec<u8>,
+    pub decoder_context: usize,
     pub rate: u32,
     pub width: usize,
     pub pitch: bool,
@@ -27,15 +29,19 @@ pub struct Conversion {
 
 pub fn convert(pth: &[u8]) -> Result<Conversion> {
     let checkpoint = checkpoint::parse_pth(pth)?;
-    let graph = graph::synthesizer::build_model(&checkpoint)?;
+    let (conditioning, decoder, decoder_context) = graph::synthesizer::build_models(&checkpoint)?;
     let mut conversion = Conversion {
-        bytes: Vec::new(),
+        conditioning: Vec::new(),
+        decoder: Vec::new(),
+        decoder_context,
         rate: checkpoint.config.sr,
         width: checkpoint.version.hidden_dim(),
         pitch: checkpoint.use_f0,
         channels: checkpoint.config.inter_channels,
     };
     drop(checkpoint);
-    conversion.bytes = onnx::writer::serialize(&graph);
+    conversion.conditioning = onnx::writer::serialize(&conditioning);
+    drop(conditioning);
+    conversion.decoder = onnx::writer::serialize(&decoder);
     Ok(conversion)
 }

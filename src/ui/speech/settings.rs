@@ -1,8 +1,5 @@
-#[path = "library.rs"]
-mod library;
-
 use super::*;
-use crate::voice::{CustomVoice, InstallStage, Pack};
+use crate::voice::{Compute, CustomVoice, InstallStage, Pack, library};
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
     Icon, IconName,
@@ -12,6 +9,38 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn resolve_voice(model: &str) -> Option<CustomVoice> {
     library::resolve(&library::model_folder().ok()?, Path::new(model))
+}
+
+fn processing(ready: bool, device: Option<Compute>) -> &'static str {
+    if !ready {
+        return "Not installed";
+    }
+    match device {
+        None => "Not used yet",
+        Some(Compute::Cpu) => "CPU",
+        Some(Compute::CpuFallback) => "CPU fallback",
+        Some(Compute::Vulkan) => "GPU (Vulkan)",
+        Some(Compute::Metal) => "GPU (Metal)",
+        Some(Compute::WebGpu) => "GPU (WebGPU)",
+        Some(Compute::WebGpuCpu) => "GPU + CPU (WebGPU)",
+        Some(Compute::DirectMl) => "GPU (DirectML)",
+        Some(Compute::DirectMlCpu) => "GPU + CPU (DirectML)",
+    }
+}
+
+fn rvc_processing(
+    status: &ComputeStatus,
+    ready: bool,
+    selected: Option<&CustomVoice>,
+    tuning: Option<RvcTuning>,
+) -> &'static str {
+    let Some(voice) = selected else { return "Off" };
+    let last = status
+        .rvc
+        .as_ref()
+        .filter(|(v, t, _)| v == voice && Some(*t) == tuning)
+        .map(|(_, _, device)| *device);
+    processing(ready, last)
 }
 
 fn tuning_menu<T, I>(
@@ -212,7 +241,7 @@ impl Kohami {
                     if ready {
                         "Installed on this device."
                     } else if supertonic {
-                        "Read replies aloud using Supertonic 3 on your CPU."
+                        "Read replies aloud on this device with Supertonic 3."
                     } else {
                         "Use your custom voice offline. No dedicated GPU needed."
                     }
@@ -272,6 +301,18 @@ impl Kohami {
             .flex_col()
             .gap_4()
             .child(crate::ui::render::heading("Voice & audio"))
+            .when_some(self.speech.service.as_ref(), |body, service| {
+                let status = &self.speech.compute;
+                let input = processing(service.dictation_ready(), status.input);
+                let output = processing(service.ready(Pack::Supertonic), status.output);
+                let rvc = rvc_processing(status, service.ready(Pack::Rvc), selected.as_ref(), tuning);
+                body.child(crate::ui::render::setting(
+                    p,
+                    "Last voice processing",
+                    format!("Voice input: {input}\nVoice output: {output}\nRVC: {rvc}"),
+                    div(),
+                ))
+            })
             .when(self.updates.updating_voice(), |body| {
                 body.child(
                     Button::new("manage-voice-update")
@@ -379,5 +420,35 @@ impl Kohami {
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Compute, ComputeStatus, CustomVoice, RvcTuning, rvc_processing};
+
+    #[test]
+    fn custom_processing_tracks_voice_and_tuning() {
+        let voice = CustomVoice {
+            model: "one.pth".into(),
+            index: None,
+        };
+        let tuning = RvcTuning::default();
+        let status = ComputeStatus {
+            rvc: Some((voice.clone(), tuning, Compute::WebGpuCpu)),
+            ..Default::default()
+        };
+        let label = |v, t| rvc_processing(&status, true, v, Some(t));
+        let other = CustomVoice {
+            model: "two.pth".into(),
+            index: None,
+        };
+        assert_eq!(label(Some(&voice), tuning), "GPU + CPU (WebGPU)");
+        assert_eq!(label(Some(&other), tuning), "Not used yet");
+        assert_eq!(
+            label(Some(&voice), RvcTuning { pitch: 0, ..tuning }),
+            "Not used yet"
+        );
+        assert_eq!(label(None, tuning), "Off");
     }
 }
