@@ -254,11 +254,14 @@ fn accelerate(builder: SessionBuilder) -> Result<SessionBuilder, &'static str> {
         .with_performance_preference(PerformancePreference::HighPerformance)
         .build()
         .error_on_failure();
+    let registration_error = |_| "registration";
     builder
         .with_parallel_execution(false)
-        .and_then(|b| b.with_memory_pattern(false))
-        .and_then(|b| b.with_execution_providers([provider]))
-        .map_err(|_| "registration")
+        .map_err(registration_error)?
+        .with_memory_pattern(false)
+        .map_err(registration_error)?
+        .with_execution_providers([provider])
+        .map_err(registration_error)
 }
 
 #[cfg(not(all(
