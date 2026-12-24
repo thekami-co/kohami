@@ -7,6 +7,7 @@ mod brand;
 mod chat;
 mod completion;
 mod ollama;
+mod recommendations;
 mod store;
 mod tools;
 mod ui;

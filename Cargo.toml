@@ -17,6 +17,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 html-escape = "0.2"
 keyring = { version = "3.6", features = ["async-secret-service", "async-io", "crypto-rust", "windows-native"] }
 libc = "0.2"
+llmfit-core = "=1.1.27"
+renamore = "0.3.2"
 rmcp = { version = "0.11", features = ["client", "transport-streamable-http-client-reqwest"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
@@ -57,6 +59,13 @@ transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["vu
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nvml-wrapper = "0.13"
+zstd = "0.13"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tar = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_System_Performance"] }

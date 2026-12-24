@@ -1,5 +1,6 @@
 mod controls;
 mod conversation;
+mod models;
 mod render;
 mod speech;
 mod syntax;
@@ -10,7 +11,11 @@ mod updates;
 
 use crate::{
     chat,
-    ollama::{LocalStatus, Model, Ollama},
+    ollama::{
+        LocalStatus, Model, Ollama,
+        install::{self, InstallStage},
+    },
+    recommendations::{Candidate, Purpose},
     store::{self, Db, Memory, Page, SearchHit, Settings},
     tools::{
         files::FileGrant,
@@ -34,8 +39,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use conversation::ChatView;
+use models::{FitScan, ModelDownloads, ModelSelection};
 use theme::Palette;
 use toast::ToastKind;
+use turn::QueuedMessage;
 
 actions!(
     kohami,
@@ -94,7 +101,6 @@ enum Modal {
     Memory(Option<(i64, i64)>),
     DeleteMemory(i64, i64),
     ClearMemory,
-    InstallModel,
     EnableWeb,
     BraveKey,
     Close,
@@ -117,15 +123,22 @@ enum DownloadTarget {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OllamaCheck {
+    Idle,
     Checking,
     Checked(LocalStatus),
     Unavailable,
+    Installing(InstallStage),
+    InstallFailed,
+    StartFailed,
+    Cancelled,
 }
 
 struct Onboarding {
     step: SetupStep,
-    target: DownloadTarget,
-    ollama: OllamaCheck,
+    skip_agent: bool,
+    initial_portrait: Option<usize>,
+    displayed_portrait: Option<usize>,
+    chosen_model: Option<String>,
     voice_offer: Result<(u64, u64), &'static str>,
     voice_error: Option<&'static str>,
     focus: FocusHandle,
@@ -159,7 +172,10 @@ struct Active {
     activities: Vec<String>,
 }
 
-type SettingsEdit = Box<dyn FnOnce(&mut Settings) + Send>;
+enum SettingsEdit {
+    Change(Box<dyn FnOnce(&mut Settings) + Send>),
+    Model(String),
+}
 
 const DEFAULT_RAIL_WIDTH: Pixels = px(248.);
 
@@ -195,6 +211,9 @@ pub struct Kohami {
     db: Option<Db>,
     db_error: Option<String>,
     ollama: anyhow::Result<Arc<Ollama>>,
+    ollama_check: OllamaCheck,
+    ollama_install: Option<CancellationToken>,
+    ollama_child: Option<tokio::process::Child>,
     settings: Option<Settings>,
     onboarding: Option<Onboarding>,
     settings_queue: std::collections::VecDeque<SettingsEdit>,
@@ -202,8 +221,13 @@ pub struct Kohami {
     models: Vec<Model>,
     model_error: Option<String>,
     refreshing: bool,
-    model_install: Option<CancellationToken>,
-    model_progress: Option<String>,
+    stale_inventory: bool,
+    model_selection: ModelSelection,
+    purpose: Purpose,
+    fit_scan: FitScan,
+    selected_downloads: Vec<Candidate>,
+    downloads: ModelDownloads,
+    queued_message: Option<QueuedMessage>,
     pages: Vec<Page>,
     chats: HashMap<i64, ChatView>,
     page: i64,
@@ -344,6 +368,9 @@ impl Kohami {
             db: None,
             db_error: None,
             ollama: Ollama::new().map(Arc::new),
+            ollama_check: OllamaCheck::Idle,
+            ollama_install: None,
+            ollama_child: None,
             settings: None,
             onboarding: None,
             settings_queue: Default::default(),
@@ -351,8 +378,13 @@ impl Kohami {
             models: Vec::new(),
             model_error: None,
             refreshing: false,
-            model_install: None,
-            model_progress: None,
+            stale_inventory: false,
+            model_selection: ModelSelection::default(),
+            purpose: Purpose::Chat,
+            fit_scan: FitScan::Idle,
+            selected_downloads: Vec::new(),
+            downloads: ModelDownloads::default(),
+            queued_message: None,
             pages: Vec::new(),
             chats: HashMap::new(),
             page: 0,
@@ -476,11 +508,14 @@ impl Kohami {
                         Ok((snapshot, data))
                     })
                     .await?;
-                Ok::<_, anyhow::Error>((db, data))
+                let managed = tokio::task::spawn_blocking(install::managed)
+                    .await?
+                    .is_ok_and(|path| path.is_some());
+                Ok::<_, anyhow::Error>((db, data, managed))
             },
             |state, result, window, cx| {
                 match result {
-                    Ok((db, (snapshot, data))) => {
+                    Ok((db, (snapshot, data), managed)) => {
                         let needs_onboarding = db.needs_onboarding();
                         state.db = Some(db);
                         state.pages = snapshot.pages;
@@ -498,7 +533,11 @@ impl Kohami {
                         if needs_onboarding {
                             state.begin_onboarding(window, cx);
                         } else {
-                            state.refresh_models(window, cx);
+                            if managed {
+                                state.check_ollama(window, cx);
+                            } else {
+                                state.refresh_models(window, cx);
+                            }
                             state.configure_updates(window, cx);
                         }
                     }
@@ -511,6 +550,7 @@ impl Kohami {
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.queued_message = None;
         if self.closing {
             return true;
         }
@@ -542,10 +582,14 @@ impl Kohami {
         self.speech.cancel_dictation_install();
         self.speech.cancel_voice_install();
         self.updates.cancel();
+        if let Some(cancel) = &self.ollama_install {
+            cancel.cancel();
+        }
         self.web_epoch.cancel();
         self.memory_epoch.cancel();
-        if let Some(token) = &self.model_install {
-            token.cancel();
+        self.downloads.waiting.clear();
+        if let Some(active) = &self.downloads.active {
+            active.cancel.cancel();
         }
         if let Some(db) = self.db.clone() {
             self.saving_before_close = true;
@@ -568,6 +612,7 @@ impl Kohami {
                 },
                 |state, result, window, cx| match result {
                     Ok(()) => {
+                        state.ollama_child = None;
                         state.closing = true;
                         window.remove_window();
                         cx.quit();
@@ -587,64 +632,6 @@ impl Kohami {
             window.remove_window();
             cx.quit();
         }
-    }
-
-    fn refresh_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refreshing {
-            return;
-        }
-        let Ok(ollama) = self.ollama.as_ref().cloned() else {
-            return;
-        };
-        self.refreshing = true;
-        self.model_error = None;
-        self.run(
-            window,
-            cx,
-            async move { ollama.models().await },
-            |state, r, window, cx| {
-                state.refreshing = false;
-                match r {
-                    Ok((models, error)) => {
-                        let previous = state.settings.as_ref().and_then(|s| s.model.clone());
-                        let next = previous
-                            .clone()
-                            .filter(|name| models.iter().any(|m| &m.name == name))
-                            .or_else(|| models.first().map(|m| m.name.clone()));
-                        state.models = models;
-                        state.model_error = error;
-                        if state.onboarding.is_none() {
-                            if previous != next && next.is_some() {
-                                if !state.speech.call_active() {
-                                    state.save_settings(move |s| s.model = next, window, cx);
-                                }
-                            } else {
-                                state.clear_unsupported_reasoning();
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        state.models.clear();
-                        state.model_error = Some(e.to_string());
-                    }
-                }
-                cx.notify();
-            },
-        );
-        cx.notify();
-    }
-
-    fn current_model(&self) -> Option<&Model> {
-        let name = self.settings.as_ref()?.model.as_deref()?;
-        self.models.iter().find(|m| m.name == name)
-    }
-
-    fn select_model(&mut self, name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.speech.call_active() {
-            return;
-        }
-        self.panel = Panel::None;
-        self.save_settings(move |s| s.model = name, window, cx);
     }
 
     fn clear_unsupported_reasoning(&self) {
@@ -676,7 +663,8 @@ impl Kohami {
         if self.db.is_none() || self.saving_before_close {
             return;
         }
-        self.settings_queue.push_back(Box::new(edit));
+        self.settings_queue
+            .push_back(SettingsEdit::Change(Box::new(edit)));
         self.save_next_settings(window, cx);
     }
 
@@ -688,19 +676,36 @@ impl Kohami {
             return;
         };
         self.saving_settings = true;
+        let choosing = matches!(edit, SettingsEdit::Model(_));
         self.run(
             window,
             cx,
-            async move { db.call(move |c| store::update_settings(c, edit)).await },
-            |state, result, window, cx| {
+            async move {
+                db.call(move |c| {
+                    store::update_settings(c, |s| match edit {
+                        SettingsEdit::Change(change) => change(s),
+                        SettingsEdit::Model(tag) => s.model = Some(tag),
+                    })
+                })
+                .await
+            },
+            move |state, result, window, cx| {
                 state.saving_settings = false;
+                if choosing {
+                    state.model_selection.finished(result.is_ok());
+                }
                 match result {
                     Ok(settings) => state.apply_saved_settings(settings, window, cx),
-                    Err(e) => state.show_toast(
-                        ToastKind::Error,
-                        format!("Couldn't save settings: {e}"),
-                        cx,
-                    ),
+                    Err(e) => {
+                        if choosing {
+                            state.disarm_message(cx);
+                        }
+                        state.show_toast(
+                            ToastKind::Error,
+                            format!("Couldn't save settings: {e}"),
+                            cx,
+                        );
+                    }
                 }
                 state.save_next_settings(window, cx);
                 cx.notify();
@@ -763,6 +768,7 @@ impl Kohami {
         if voice_changed {
             self.stop_audio();
         }
+        self.try_send_queued(window, cx);
     }
 
     fn set_composer_name(&self, name: &str, window: &mut Window, cx: &mut Context<Self>) {

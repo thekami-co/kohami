@@ -118,7 +118,7 @@ pub(crate) fn github_redirects() -> Policy {
     })
 }
 
-fn client(redirects: Policy) -> Result<Client> {
+pub(crate) fn client(redirects: Policy) -> Result<Client> {
     Ok(Client::builder()
         .user_agent(concat!("Kohami/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
@@ -243,49 +243,55 @@ impl Release {
                 .is_none_or(|len| len == self.bytes),
             "The update size did not match the published release."
         );
-        self.save_verified(directory, response.bytes_stream(), progress)
-            .await
+        save_verified(
+            directory,
+            response.bytes_stream(),
+            self.bytes,
+            &self.sha256,
+            progress,
+        )
+        .await
     }
+}
 
-    async fn save_verified<B: AsRef<[u8]>>(
-        &self,
-        directory: &Path,
-        chunks: impl Stream<Item = reqwest::Result<B>>,
-        progress: &watch::Sender<(u64, u64)>,
-    ) -> Result<NamedTempFile> {
-        let file = NamedTempFile::new_in(directory)
-            .context("Could not save the update. Check the folder's permissions.")?;
-        let mut writer = tokio::fs::File::from_std(file.as_file().try_clone()?);
-        let mut hash = Sha256::new();
-        let mut received = 0;
-        let mut last_report = Instant::now();
-        let mut chunks = std::pin::pin!(chunks);
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.context("The update download stopped. Please try again.")?;
-            let bytes = chunk.as_ref();
-            received += bytes.len() as u64;
-            ensure!(
-                received <= self.bytes,
-                "The update exceeded its published size."
-            );
-            hash.update(bytes);
-            writer
-                .write_all(bytes)
-                .await
-                .context("Could not save the update. Check your free space.")?;
-            if last_report.elapsed() >= Duration::from_millis(50) {
-                progress.send_replace((received, self.bytes));
-                last_report = Instant::now();
-            }
+pub(crate) async fn save_verified<B: AsRef<[u8]>>(
+    directory: &Path,
+    chunks: impl Stream<Item = reqwest::Result<B>>,
+    bytes: u64,
+    sha256: &str,
+    progress: &watch::Sender<(u64, u64)>,
+) -> Result<NamedTempFile> {
+    let file = NamedTempFile::new_in(directory)
+        .context("Could not save the download. Check the folder's permissions.")?;
+    let mut writer = tokio::fs::File::from_std(file.as_file().try_clone()?);
+    let mut hash = Sha256::new();
+    let mut received = 0;
+    let mut last_report = Instant::now();
+    let mut chunks = std::pin::pin!(chunks);
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.context("The download stopped. Please try again.")?;
+        let data = chunk.as_ref();
+        received += data.len() as u64;
+        ensure!(received <= bytes, "Download exceeded its published size.");
+        hash.update(data);
+        writer
+            .write_all(data)
+            .await
+            .context("Could not save the download. Check your free space.")?;
+        if last_report.elapsed() >= Duration::from_millis(50) {
+            progress.send_replace((received, bytes));
+            last_report = Instant::now();
         }
-        ensure!(
-            received == self.bytes && format!("{:x}", hash.finalize()) == self.sha256,
-            "The update failed SHA-256 verification. Please try again."
-        );
-        writer.flush().await?;
-        writer.sync_all().await?;
-        Ok(file)
     }
+    ensure!(received == bytes, "The download was incomplete.");
+    progress.send_replace((received, bytes));
+    ensure!(
+        format!("{:x}", hash.finalize()) == sha256,
+        "The download failed SHA-256 verification. Please try again."
+    );
+    writer.flush().await?;
+    writer.sync_all().await?;
+    Ok(file)
 }
 
 #[cfg(target_os = "linux")]
@@ -459,10 +465,15 @@ mod tests {
         for tail in [b"".as_slice(), b"bad", b"oversize"] {
             let chunks = stream::iter([Ok(&PACKAGE[..PACKAGE.len() - 3]), Ok(tail)]);
             assert!(
-                release
-                    .save_verified(dir.path(), chunks, &progress)
-                    .await
-                    .is_err()
+                save_verified(
+                    dir.path(),
+                    chunks,
+                    release.bytes,
+                    &release.sha256,
+                    &progress
+                )
+                .await
+                .is_err()
             );
             assert!(dir.path().read_dir()?.next().is_none());
         }
@@ -470,6 +481,34 @@ mod tests {
         cancel.cancel();
         let error = release.install(cancel, progress).await.unwrap_err();
         assert_eq!(error.to_string(), "Update cancelled.");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reports_verified_bytes_and_cleans_up_an_interrupted_stream() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bytes = PACKAGE.len() as u64;
+        let digest = format!("{:x}", Sha256::digest(PACKAGE));
+        let (progress, _) = watch::channel((0, bytes));
+        let chunks = stream::iter([Ok(&PACKAGE[..4]), Ok(&PACKAGE[4..])]);
+        let file = save_verified(dir.path(), chunks, bytes, &digest, &progress).await?;
+        assert_eq!(*progress.borrow(), (bytes, bytes));
+        assert_eq!(std::fs::read(file.path())?, PACKAGE);
+        drop(file);
+
+        // Cancel once the writer has consumed a chunk, while it awaits the next.
+        let cancel = CancellationToken::new();
+        let chunks = stream::iter([Ok(&PACKAGE[..4])]).chain(stream::once(async {
+            cancel.cancel();
+            std::future::pending().await
+        }));
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            result = save_verified(dir.path(), chunks, bytes, &digest, &progress) => {
+                panic!("An interrupted stream must not finish: {result:?}");
+            }
+        }
+        assert!(dir.path().read_dir()?.next().is_none());
         Ok(())
     }
 
@@ -493,7 +532,14 @@ mod tests {
             .unwrap();
         let (progress, _) = watch::channel((0, 0));
         let chunks = stream::iter([Ok(&PACKAGE[..4]), Ok(&PACKAGE[4..])]);
-        let verified = release.save_verified(dir.path(), chunks, &progress).await?;
+        let verified = save_verified(
+            dir.path(),
+            chunks,
+            release.bytes,
+            &release.sha256,
+            &progress,
+        )
+        .await?;
         assert_eq!(std::fs::read(&path)?, old);
         first.replace(verified)?;
         assert!(

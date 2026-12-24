@@ -31,6 +31,10 @@ If an answer sounds off, try asking “Can you verify that against an official s
 
 You can copy code straight from a reply. When a Markdown code block has a language tag like `python`, `rust`, or `tsx`, Kohami highlights the code to match your theme.
 
+Ask “List my Downloads folder” or type `/dir Downloads` or `/ls Downloads`. To organize files, attach a folder to the chat. Use `/mkdir Photos`, then `/move "Trip photo.jpg" "Photos\Trip photo.jpg"`. Windows, macOS, and Linux use the same built-in commands: `/dir` (`/ls`), `/type` (`/cat`), `/findstr` (`/grep`), `/md` (`/mkdir`), `/move` (`/mv`), and `/del` (`/rm`). Use relative paths with `\` or `/` and quote names with spaces.
+
+Kohami asks before each change, including changes suggested by skills. Moves won’t overwrite files. Deletion is permanent. These commands don’t run a system shell.
+
 Kohami follows your system theme by default. To stick with Kohami Light or Dark, pick one in **Settings → Appearance**. Both use Pleat’s colors.
 
 ## Talking to Kohami

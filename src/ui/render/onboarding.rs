@@ -9,7 +9,7 @@ impl SetupStep {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Ollama => "Local model",
+            Self::Ollama => "Models",
             Self::Agent => "Your agent",
             Self::Voice => "Voice",
         }
@@ -17,25 +17,20 @@ impl SetupStep {
 
     fn copy(self) -> (&'static str, &'static str) {
         match self {
-            Self::Ollama => (
-                "Connect to Ollama",
-                "Ollama runs the model behind your chats on this computer.",
-            ),
+            Self::Ollama => ("Connect to Ollama", "Ollama runs models on this computer."),
             Self::Agent => (
-                "Name your agent",
-                "Choose a name. A picture and instructions are optional.",
+                "Make it yours",
+                "Your assistant is ready as Kohami. Change the name or picture if you like.",
             ),
             Self::Voice => (
-                "Listen to replies",
-                "Install offline voice to read replies aloud. No GPU needed.",
+                "Voice is optional",
+                "Download either feature, both, or neither. They work offline after setup.",
             ),
         }
     }
 }
 
 impl DownloadTarget {
-    const ALL: [Self; 3] = [Self::Windows, Self::Mac, Self::Linux];
-
     fn current() -> Self {
         if cfg!(target_os = "windows") {
             Self::Windows
@@ -70,10 +65,19 @@ impl DownloadTarget {
 impl Kohami {
     pub(in crate::ui) fn begin_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_agent_fields(window, cx);
+        let initial_portrait = self
+            .agent_avatar
+            .is_none()
+            .then(|| random_portrait(None, &mut rand::thread_rng()));
+        if let Some(index) = initial_portrait {
+            self.agent_avatar = Some(portrait_attachment(index));
+        }
         self.onboarding = Some(Onboarding {
+            initial_portrait,
+            displayed_portrait: initial_portrait,
+            skip_agent: false,
             step: SetupStep::Ollama,
-            target: DownloadTarget::current(),
-            ollama: OllamaCheck::Checking,
+            chosen_model: None,
             voice_offer: self.speech.local_voice_offer(),
             voice_error: None,
             focus: cx.focus_handle(),
@@ -121,59 +125,36 @@ impl Kohami {
         }
     }
 
-    fn check_ollama(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(setup) = self.onboarding.as_mut() else {
-            return;
-        };
-        let Ok(ollama) = self.ollama.as_ref().cloned() else {
-            setup.ollama = OllamaCheck::Unavailable;
-            cx.notify();
-            return;
-        };
-        setup.ollama = OllamaCheck::Checking;
-        self.models.clear();
-        self.model_error = None;
-        self.run(
-            window,
-            cx,
-            async move { ollama.local_status().await },
-            |state, status, w, c| {
-                if let Some(setup) = state.onboarding.as_mut() {
-                    setup.ollama = OllamaCheck::Checked(status);
-                    if status == LocalStatus::Running {
-                        state.refresh_models(w, c);
-                    }
-                    c.notify();
-                }
-            },
-        );
-        cx.notify();
-    }
-
     fn change_setup_step(&mut self, step: SetupStep, window: &mut Window, cx: &mut Context<Self>) {
         let Some(setup) = self.onboarding.as_mut() else {
             return;
         };
-        if setup.step == step || self.saving_settings {
+        if setup.step == step || self.saving_settings || self.agent_image_task.is_some() {
             return;
         }
-        if setup.step == SetupStep::Agent
-            && step == SetupStep::Voice
-            && self.agent_name.read(cx).value().trim().is_empty()
-        {
+        setup.step = step;
+        setup.transition += 1;
+        setup.portrait_motion_at = None;
+        setup.error = None;
+        let transition = setup.transition;
+        self.focus_onboarding(window, cx);
+        self.schedule_portrait_motion(step, transition, window, cx);
+        cx.notify();
+    }
+
+    fn finish_agent_step(&mut self, skip: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(setup) = self.onboarding.as_mut() else {
+            return;
+        };
+        if !skip && self.agent_name.read(cx).value().trim().is_empty() {
             setup.error = Some("Enter an agent name.".into());
             self.agent_name
                 .update(cx, |input, cx| input.focus(window, cx));
-        } else {
-            setup.step = step;
-            setup.transition += 1;
-            setup.portrait_motion_at = None;
-            setup.error = None;
-            let transition = setup.transition;
-            self.focus_onboarding(window, cx);
-            self.schedule_portrait_motion(step, transition, window, cx);
+            cx.notify();
+            return;
         }
-        cx.notify();
+        setup.skip_agent = skip;
+        self.change_setup_step(SetupStep::Voice, window, cx);
     }
 
     fn finish_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -184,19 +165,19 @@ impl Kohami {
             return;
         };
         setup.error = None;
-        let name = self.agent_name.read(cx).value().trim().to_owned();
-        let instructions = self.instructions.read(cx).value().to_string();
-        let avatar = self.agent_avatar.as_ref().map(|a| a.png.clone());
-        let model = self
-            .current_model()
-            .or_else(|| self.models.first())
-            .map(|m| m.name.clone());
+        let edit_agent = agent_edit(
+            setup.initial_portrait,
+            (!setup.skip_agent).then(|| AgentDraft {
+                name: self.agent_name.read(cx).value().trim().to_owned(),
+                instructions: self.instructions.read(cx).value().to_string(),
+                avatar: self.agent_avatar.as_ref().map(|image| image.png.clone()),
+            }),
+        );
+        let model = self.current_model().map(|m| m.name.clone());
         self.saving_settings = true;
         self.run(window, cx, async move {
             db.call(move |c| store::complete_onboarding(c, |s| {
-                s.name = name;
-                s.system_prompt = instructions;
-                s.avatar_png = avatar;
+                edit_agent(s);
                 if model.is_some() {
                     s.model = model;
                 }
@@ -209,12 +190,11 @@ impl Kohami {
                     let setup = state.onboarding.take().expect("onboarding is saving");
                     state.configure_updates(w, c);
                     state.agent_avatar = None;
-                    if setup.ollama != OllamaCheck::Checked(LocalStatus::Running) {
-                        state.refresh_models(w, c);
-                    } else if state.current_model().is_none()
-                        && let Some(model) = state.models.first()
+                    if let Some(chosen) = setup.chosen_model
+                        && state.current_model().is_none_or(|m| m.name != chosen)
+                        && state.models.iter().any(|m| m.name == chosen)
                     {
-                        state.select_model(Some(model.name.clone()), w, c);
+                        state.select_model(chosen, w, c);
                     }
                     state.focus_composer(w, c);
                 }
@@ -244,22 +224,39 @@ impl Kohami {
             px(12.)
         };
         let step = setup.step;
-        let (title, intro) = step.copy();
+        let (title, intro) = if step == SetupStep::Ollama
+            && self.ollama_check == OllamaCheck::Checked(LocalStatus::Running)
+        {
+            MODEL_COPY
+        } else {
+            step.copy()
+        };
         let reduced = self.setup_motion_reduced(cx);
-        let motion_at = if reduced {
+        let motion_at = if reduced || step == SetupStep::Voice {
             None
         } else {
             setup.portrait_motion_at
         };
         let expression = match step {
-            SetupStep::Ollama => match setup.ollama {
-                OllamaCheck::Checking | OllamaCheck::Checked(LocalStatus::Running) => {
+            SetupStep::Ollama => match self.ollama_check {
+                OllamaCheck::Idle | OllamaCheck::Checking | OllamaCheck::Installing(_) => {
                     Pleat::Curious
                 }
+                OllamaCheck::Checked(LocalStatus::Running) => Pleat::Relieved,
                 _ => Pleat::Puzzled,
             },
             SetupStep::Agent => Pleat::Focused,
-            SetupStep::Voice => Pleat::Singing,
+            SetupStep::Voice
+                if self.speech.local_voice_ready() && self.speech.dictation_ready() =>
+            {
+                Pleat::Relieved
+            }
+            SetupStep::Voice
+                if self.speech.local_voice_ready() || self.speech.voice_installing() =>
+            {
+                Pleat::Singing
+            }
+            SetupStep::Voice => Pleat::Listening,
         };
         let heading = col()
             .min_w_0()
@@ -283,7 +280,7 @@ impl Kohami {
             panel_entrance(heading, ("setup-heading", setup.transition)).into_any_element()
         };
         let controls = match step {
-            SetupStep::Ollama => self.render_ollama_setup(setup, p, cx),
+            SetupStep::Ollama => self.render_ollama_setup(p, cx),
             SetupStep::Agent => self.render_agent_setup(setup, p, cx),
             SetupStep::Voice => self.render_voice_setup(setup, p, cx),
         };
@@ -346,14 +343,17 @@ impl Kohami {
     fn setup_footer(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {
         let step = setup.step;
         let action = match step {
-            SetupStep::Ollama if self.models.is_empty() => "Continue without a model",
+            SetupStep::Ollama
+                if self.ollama_check != OllamaCheck::Checked(LocalStatus::Running) =>
+            {
+                "Set up later"
+            }
+            SetupStep::Ollama if self.models.is_empty() && self.downloads.active.is_none() => {
+                "Choose later"
+            }
             SetupStep::Ollama | SetupStep::Agent => "Continue",
             SetupStep::Voice if self.saving_settings => "Saving setup…",
-            SetupStep::Voice
-                if self.speech.local_voice_ready() || self.speech.voice_installing() =>
-            {
-                "Open chat"
-            }
+            SetupStep::Voice if self.speech.voice_chosen() => "Open chat",
             SetupStep::Voice => "Skip to chat",
         };
         let blocked = self.saving_settings || self.agent_image_task.is_some();
@@ -381,260 +381,275 @@ impl Kohami {
                     }))
                     .into_any_element(),
             })
+            .when(step == SetupStep::Agent, |footer| {
+                footer.child(div().flex_1()).child(
+                    setup_button("setup-skip-agent", "Skip")
+                        .ghost()
+                        .h(px(40.))
+                        .disabled(blocked)
+                        .on_click(
+                            cx.listener(|state, _, w, c| state.finish_agent_step(true, w, c)),
+                        ),
+                )
+            })
             .child(
-                setup_button("setup-next", action)
+                Button::new("setup-next")
+                    .label(if step == SetupStep::Ollama && self.can_download() {
+                        self.download_label()
+                    } else {
+                        action.to_owned()
+                    })
                     .h(px(40.))
                     .px_4()
                     .primary()
-                    .disabled(
-                        blocked
-                            || (step == SetupStep::Ollama && setup.ollama == OllamaCheck::Checking),
-                    )
+                    .disabled(blocked)
                     .on_click(cx.listener(move |state, _, w, c| match step {
-                        SetupStep::Ollama => state.change_setup_step(SetupStep::Agent, w, c),
-                        SetupStep::Agent => state.change_setup_step(SetupStep::Voice, w, c),
+                        SetupStep::Ollama => {
+                            if state.can_download() {
+                                state.download_selected(w, c);
+                            }
+                            state.change_setup_step(SetupStep::Agent, w, c);
+                        }
+                        SetupStep::Agent => state.finish_agent_step(false, w, c),
                         SetupStep::Voice => state.finish_onboarding(w, c),
                     })),
             )
     }
 
     fn render_voice_setup(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {
-        use crate::voice::Pack;
-
-        let card = card(p);
-        let body = col().gap_2();
-        if let Some((details, cancel, progress)) = self.voice_install_controls(Pack::Supertonic, cx)
-        {
-            return body
-                .child(
-                    card.child(setting(
-                        p,
-                        "Local voice",
-                        details,
-                        cancel.ghost().h(px(36.)),
-                    ))
-                    .when_some(install_progress_bar(progress, p), |d, bar| {
-                        d.child(div().px_3().pb_3().child(bar))
-                    }),
-                )
-                .child(sub(
-                    "You can open chat now. Manage the download in Settings → Voice & audio.",
-                    p,
-                ));
-        }
-        if self.speech.local_voice_ready() {
-            return card
-                .p_3()
-                .gap_1()
-                .child(
-                    LiveRegion::new("setup-voice-ready", "Local voice is ready.")
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(sub("Choose Read aloud on a reply to hear it.", p));
-        }
-        let (download, disk) = match setup.voice_offer {
-            Ok(size) => size,
-            Err(error) => {
-                return card
-                    .p_3()
-                    .child(LiveRegion::new("setup-voice-unavailable", error).text_color(p.muted));
-            }
-        };
-        let action = if setup.voice_error.is_some() {
-            "Retry"
-        } else {
-            "Install"
-        };
-        let install = setup_button("supertonic-install", action)
-            .outline()
-            .disabled(self.saving_settings)
-            .on_click(cx.listener(|s, _, w, c| s.install_voice(Pack::Supertonic, w, c)));
-        let size = format!(
-            "{} MB download · {} MB free space required",
-            download.div_ceil(1_000_000),
-            disk.div_ceil(1_000_000),
-        );
-        body.child(card.child(setting(p, "Local voice", size, install)))
-            .when_some(setup.voice_error, |d, error| {
-                d.child(LiveRegion::new("setup-voice-error", error).text_color(p.danger))
+        let input = self.speech.dictation_installing();
+        let output = self.speech.voice_installing();
+        col()
+            .gap_3()
+            .children(self.render_dictation_install(speech::DictationSurface::Onboarding, p, cx))
+            .child(self.render_spoken_replies(setup, p, cx))
+            .when(input || output, |d| {
+                let status = if input && output {
+                    "Voice downloads run one at a time. Downloads continue in chat."
+                } else {
+                    "Downloads continue in chat."
+                };
+                d.child(sub(status, p))
             })
             .child(sub(
-                "You can install this later in Settings → Voice & audio.",
+                "Manage downloads later in Settings → Voice & audio.",
                 p,
             ))
     }
 
-    fn render_ollama_setup(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {
-        use OllamaCheck::{Checked, Checking, Unavailable};
-        let status = match setup.ollama {
-            Unavailable => "Couldn’t check for Ollama",
-            Checking => "Checking this computer for Ollama…",
-            Checked(LocalStatus::Running) => "Ollama is running",
-            Checked(LocalStatus::Installed) => "Ollama isn’t running",
-            Checked(LocalStatus::NotFound) => "Ollama wasn’t found",
+    fn render_spoken_replies(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {
+        use crate::voice::Pack;
+
+        let section = |action| speech::voice_section("Listen to replies", action, p);
+        let status = |text: &'static str| {
+            LiveRegion::new("spoken-replies-status", text)
+                .text_size(px(13.))
+                .text_color(p.muted)
         };
-        let running = setup.ollama == Checked(LocalStatus::Running);
-        let mut body = col().gap_3().child(
-            row()
-                .items_center()
-                .gap_3()
-                .p_3()
-                .rounded(px(12.))
-                .bg(p.rail)
-                .border_1()
-                .border_color(p.line)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(40.))
-                        .rounded(px(10.))
-                        .bg(if running {
-                            p.success.opacity(0.14)
-                        } else {
-                            p.surface
-                        })
-                        .text_color(if running { p.success } else { p.muted })
-                        .child(
-                            Icon::from(if running {
-                                IconName::CircleCheck
-                            } else {
-                                IconName::Info
-                            })
-                            .small(),
-                        ),
-                )
-                .child(
-                    col().gap_1().child(sub("Connection status", p)).child(
-                        LiveRegion::new("setup-ollama-status", status)
-                            .font_weight(FontWeight::SEMIBOLD),
-                    ),
-                ),
+        if let Some((stage, cancel, progress)) = self.voice_install_controls(Pack::Supertonic, cx) {
+            return section(Some(cancel.ghost().h(px(36.)).px_3()))
+                .child(status(stage))
+                .children(install_progress_bar(progress, p))
+                .when_some(speech::progress_bytes(progress), |d, bytes| {
+                    d.child(sub(bytes, p).text_size(px(12.)))
+                });
+        }
+        if self.speech.local_voice_ready() {
+            return section(None).child(status("Ready. Choose Read aloud on a reply to hear it."));
+        }
+        let (download, disk) = match setup.voice_offer {
+            Ok(size) => size,
+            Err(error) => return section(None).child(status(error)),
+        };
+        let (action, accessible) = if setup.voice_error.is_some() {
+            ("Retry download", "Retry download of spoken replies")
+        } else {
+            ("Download spoken replies", "Download spoken replies")
+        };
+        let install = setup_button("supertonic-install", action)
+            .accessibility_label(accessible)
+            .outline()
+            .disabled(self.saving_settings || self.updates.updating_voice())
+            .on_click(cx.listener(|s, _, w, c| s.install_voice(Pack::Supertonic, w, c)));
+        let size = format!(
+            "{} download · up to {} free storage required.",
+            download_size(download),
+            download_size(disk),
         );
-        let retry = || {
-            setup_button("setup-retry-ollama", "Check again")
-                .ghost()
-                .on_click(cx.listener(|state, _, w, c| state.check_ollama(w, c)))
+        section(Some(install))
+            .child(status("Choose Read aloud on a reply to hear it."))
+            .child(sub(size, p).text_size(px(12.)))
+            .when_some(setup.voice_error, |d, error| {
+                d.child(
+                    LiveRegion::new("spoken-replies-error", error)
+                        .text_size(px(13.))
+                        .text_color(p.danger),
+                )
+            })
+    }
+
+    pub(super) fn render_ollama_setup(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        use OllamaCheck::*;
+        let status = match self.ollama_check {
+            Checked(LocalStatus::Running) => return self.model_suggestions(p, cx),
+            Idle | Checking => "Checking this computer for Ollama…",
+            Checked(LocalStatus::Installed) => "Open Ollama, then check again.",
+            Checked(LocalStatus::NotFound) => "Ollama wasn’t found.",
+            Unavailable => "Couldn’t check for Ollama.",
+            Installing(InstallStage::Downloading(..)) => "Downloading Ollama…",
+            Installing(InstallStage::Verifying) => "Verifying Ollama…",
+            Installing(InstallStage::Extracting) => "Unpacking Ollama…",
+            Installing(InstallStage::Starting) => "Starting Ollama…",
+            InstallFailed => "Couldn’t install Ollama. Check your connection and free space.",
+            StartFailed => "Ollama couldn’t start. Try again or install it from the website.",
+            Cancelled => "Ollama setup cancelled.",
         };
-        match setup.ollama {
-            Checking => {}
-            Unavailable => {
-                body = body.child(sub("Restart Kohami to try the check again.", p));
-            }
-            Checked(LocalStatus::Running) => {
-                if let Some(progress) = &self.model_progress {
-                    body = body.child(sub(progress.clone(), p)).child(
-                        row().child(
-                            setup_button("setup-model-cancel", "Cancel download")
-                                .ghost()
-                                .on_click(cx.listener(|state, _, _, cx| {
-                                    if let Some(cancel) = &state.model_install {
-                                        cancel.cancel();
-                                    }
-                                    cx.notify();
-                                })),
+        let mut body = card(p)
+            .p_4()
+            .gap_3()
+            .child(LiveRegion::new("ollama-status", status).font_weight(FontWeight::SEMIBOLD));
+        let (_, url, guide) = DownloadTarget::current().guide();
+        match self.ollama_check {
+            Idle | Checking => return body,
+            Installing(stage) => {
+                if let InstallStage::Downloading(done, total) = stage {
+                    body = body.child(sub(
+                        format!(
+                            "{} / {} · {}%",
+                            download_size(done),
+                            download_size(total),
+                            done * 100 / total
                         ),
-                    );
-                } else if self.refreshing {
-                    body = body.child(sub("Finding local chat models…", p));
-                } else if let Some(model) = self.current_model().or_else(|| self.models.first()) {
-                    body = body.child(
-                        row()
-                            .items_center()
-                            .gap_3()
-                            .p_3()
-                            .rounded(px(12.))
-                            .bg(p.rail)
-                            .border_1()
-                            .border_color(p.line)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(40.))
-                                    .rounded(px(10.))
-                                    .bg(p.accent.opacity(0.14))
-                                    .text_color(p.accent)
-                                    .child(Icon::empty().path("icons/cpu.svg").size(px(18.))),
-                            )
-                            .child(
-                                col().gap_1().child(sub("Active model", p)).child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(model.name.clone()),
-                                ),
-                            ),
-                    );
-                } else if self.model_error.is_some() {
-                    body = body.child(sub("Couldn’t read the local models. Check that Ollama is up to date, then retry.", p)).child(row().child(retry()));
-                } else {
-                    body = body.child(sub("No local chat model yet. Download Qwen3 1.7B (about 1.4 GB), or choose a model later.", p))
-                        .child(row().child(setup_button("setup-install-model", "Download Qwen3").outline()
-                            .on_click(cx.listener(|state, _, w, c| state.open_modal(Modal::InstallModel, w, c)))));
+                        p,
+                    ));
                 }
+                return body.child(
+                    row().child(setup_button("cancel-ollama", "Cancel").outline().on_click(
+                        cx.listener(|s, _, _, _| {
+                            if let Some(token) = &s.ollama_install {
+                                token.cancel();
+                            }
+                        }),
+                    )),
+                );
             }
             Checked(LocalStatus::Installed) => {
-                body = body.child(sub(if cfg!(target_os = "linux") {
-                    "Start the Ollama service or run this in a terminal, then check again:"
-                } else {
-                    "Open the Ollama app, then check again. You can also run this in a terminal:"
-                }, p)).child(key("ollama serve", p)).child(row().child(retry()));
-            }
-            Checked(LocalStatus::NotFound) => {
-                let (_, url, guide) = setup.target.guide();
                 body = body
-                    .child(row().flex_wrap().children(DownloadTarget::ALL.map(|item| {
-                        let name = item.guide().0;
-                        setup_button(("setup-platform", item as usize), name)
-                            .ghost()
-                            .selected(item == setup.target)
-                            .aria_selected(item == setup.target)
-                            .on_click(cx.listener(move |state, _, _, c| {
-                                if let Some(setup) = state.onboarding.as_mut() {
-                                    setup.target = item;
-                                }
-                                c.notify();
-                            }))
-                    })))
-                    .child(sub(guide, p))
-                    .child(
-                        row()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                setup_button("setup-get-ollama", "Get Ollama")
-                                    .outline()
-                                    .on_click(move |_, _, c| c.open_url(url)),
-                            )
-                            .child(retry()),
-                    );
+                    .child(sub(
+                        if cfg!(target_os = "linux") {
+                            "Start the Ollama service or run this in a terminal:"
+                        } else {
+                            "You can also run this in a terminal:"
+                        },
+                        p,
+                    ))
+                    .child(key("ollama serve", p));
             }
+            Checked(LocalStatus::NotFound) | InstallFailed => {
+                if let Some(bundle) = install::bundle() {
+                    body = body
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .child(
+                                    setup_button(
+                                        "install-ollama",
+                                        if self.ollama_check == InstallFailed {
+                                            "Retry"
+                                        } else {
+                                            "Install here"
+                                        },
+                                    )
+                                    .primary()
+                                    .on_click(cx.listener(|s, _, w, c| s.setup_ollama(None, w, c))),
+                                )
+                                .child(sub(format!("About {}", download_size(bundle.bytes)), p)),
+                        )
+                        .child(sub("For Kohami only. No administrator access needed.", p));
+                }
+            }
+            _ => {}
         }
-        body
+        let stopped = self.ollama_check == Checked(LocalStatus::Installed);
+        body.child(
+            row()
+                .flex_wrap()
+                .when(!stopped, |r| {
+                    r.child(
+                        setup_button("get-ollama", "Get it from the website")
+                            .outline()
+                            .on_click(move |_, _, c| c.open_url(url)),
+                    )
+                })
+                .child(
+                    setup_button(
+                        "check-ollama",
+                        if matches!(self.ollama_check, StartFailed | Cancelled | Unavailable) {
+                            "Retry"
+                        } else {
+                            "Check again"
+                        },
+                    )
+                    .ghost()
+                    .on_click(cx.listener(|s, _, w, c| s.check_ollama(w, c))),
+                ),
+        )
+        .when(!stopped, |d| d.child(sub(guide, p)))
+    }
+
+    fn change_setup_picture(&mut self, shuffle: bool, cx: &mut Context<Self>) {
+        let Some(setup) = self.onboarding.as_mut() else {
+            return;
+        };
+        setup.displayed_portrait = if shuffle {
+            Some(random_portrait(
+                setup.displayed_portrait,
+                &mut rand::thread_rng(),
+            ))
+        } else {
+            setup.initial_portrait
+        };
+        self.agent_avatar = match setup.displayed_portrait {
+            Some(index) => Some(portrait_attachment(index)),
+            None => self
+                .settings
+                .as_ref()
+                .and_then(|s| s.avatar_png.as_ref())
+                .zip(self.avatar.as_ref())
+                .map(|(png, thumb)| Attachment {
+                    png: png.clone(),
+                    thumb: thumb.clone(),
+                }),
+        };
+        cx.notify();
     }
 
     fn render_agent_setup(&self, setup: &Onboarding, p: Palette, cx: &mut Context<Self>) -> Div {
         let picking = self.agent_image_task.is_some();
         let name = self.agent_name.read(cx).value();
         let name_field = col()
-            .flex_1()
-            .min_w(px(140.))
             .gap_1()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Agent name"))
             .child(Input::new(&self.agent_name).aria_label("Agent name"))
             .when_some(setup.error.as_ref(), |field, error| {
                 field.child(LiveRegion::new("setup-name-error", error.clone()).text_color(p.danger))
             });
-        let picture = row()
+        let uploaded = setup.displayed_portrait.is_none()
+            && self.agent_avatar.as_ref().is_some_and(|image| {
+                self.avatar
+                    .as_ref()
+                    .is_none_or(|saved| !Arc::ptr_eq(saved, &image.thumb))
+            });
+        let picture_actions = row()
+            .flex_1()
+            .flex_wrap()
             .gap_2()
-            .child(agent_mark(
-                p,
-                36.,
-                name.trim(),
-                self.agent_avatar.as_ref().map(|image| &image.thumb),
-            ))
+            .child(
+                setup_button("setup-shuffle-picture", "Shuffle picture")
+                    .outline()
+                    .disabled(picking)
+                    .on_click(cx.listener(|state, _, _, c| state.change_setup_picture(true, c))),
+            )
             .child(
                 setup_button(
                     "setup-choose-picture",
@@ -648,27 +663,30 @@ impl Kohami {
                 .disabled(picking)
                 .on_click(cx.listener(|state, _, w, c| state.choose_image(true, w, c))),
             )
-            .when(self.agent_avatar.is_some(), |d| {
+            .when(uploaded, |d| {
                 d.child(
                     icon("setup-remove-picture", "icons/x.svg", "Remove picture")
                         .h(px(36.))
                         .disabled(picking)
-                        .on_click(cx.listener(|state, _, _, c| {
-                            state.agent_avatar = None;
-                            c.notify();
-                        })),
+                        .on_click(
+                            cx.listener(|state, _, _, c| state.change_setup_picture(false, c)),
+                        ),
                 )
             });
         col()
             .gap_4()
             .child(
                 row()
-                    .items_start()
-                    .flex_wrap()
                     .gap_3()
-                    .child(name_field)
-                    .child(picture.mt(px(24.))),
+                    .child(agent_mark(
+                        p,
+                        72.,
+                        name.trim(),
+                        self.agent_avatar.as_ref().map(|image| &image.thumb),
+                    ))
+                    .child(picture_actions),
             )
+            .child(name_field)
             .child(
                 col()
                     .gap_1()
@@ -684,6 +702,43 @@ impl Kohami {
                     .child(Textarea::new(&self.instructions).aria_label("Instructions (optional)")),
             )
             .child(sub("You can change these later in Settings → Agent.", p))
+    }
+}
+
+fn random_portrait(current: Option<usize>, rng: &mut impl rand::Rng) -> usize {
+    let available = brand::AVATARS.len() - usize::from(current.is_some());
+    let index = rng.gen_range(0..available);
+    index + usize::from(current.is_some_and(|excluded| index >= excluded))
+}
+
+fn portrait_attachment(index: usize) -> Attachment {
+    let png = brand::AVATARS[index].to_vec();
+    Attachment {
+        thumb: image_asset(png.clone()),
+        png,
+    }
+}
+
+struct AgentDraft {
+    name: String,
+    instructions: String,
+    avatar: Option<Vec<u8>>,
+}
+
+fn agent_edit(
+    initial_portrait: Option<usize>,
+    draft: Option<AgentDraft>,
+) -> impl FnOnce(&mut Settings) {
+    move |settings| {
+        if let Some(draft) = draft {
+            settings.name = draft.name;
+            settings.system_prompt = draft.instructions;
+            settings.avatar_png = draft.avatar;
+        } else if let Some(index) = initial_portrait {
+            settings
+                .avatar_png
+                .get_or_insert_with(|| brand::AVATARS[index].to_vec());
+        }
     }
 }
 
@@ -809,4 +864,76 @@ fn pleat_card(expression: Pleat, motion_at: Option<Instant>, large: bool, p: Pal
 
 fn setup_button(id: impl Into<ElementId>, text: &'static str) -> Button {
     Button::new(id).label(text).h(px(36.)).px_3()
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+    use rand::{SeedableRng, rngs::StdRng};
+    use std::prelude::v1::test;
+
+    #[test]
+    fn shuffle_offers_every_other_picture() {
+        let mut rng = StdRng::seed_from_u64(17);
+        for current in std::iter::once(None).chain((0..brand::AVATARS.len()).map(Some)) {
+            let mut seen = [false; brand::AVATARS.len()];
+            for _ in 0..128 {
+                seen[random_portrait(current, &mut rng)] = true;
+            }
+            for (index, offered) in seen.into_iter().enumerate() {
+                assert_eq!(offered, current != Some(index));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn skipping_or_accepting_edits_saves_the_right_profile() -> anyhow::Result<()> {
+        for (skip, existing) in [(true, false), (true, true), (false, false)] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("profile.sqlite3");
+            let db = Db::open_at(&path).await?;
+            assert!(db.needs_onboarding());
+            let initial = db
+                .call(move |c| {
+                    if existing {
+                        store::update_settings(c, |s| {
+                            s.name = "Hana".into();
+                            s.system_prompt = "Use plain English.".into();
+                            s.avatar_png = Some(brand::AVATARS[0].to_vec());
+                        })
+                    } else {
+                        store::snapshot(c).map(|s| s.settings)
+                    }
+                })
+                .await?;
+            let upload = brand::AVATARS[4];
+            let draft = AgentDraft {
+                name: if skip { "" } else { "Finch" }.into(),
+                instructions: "Use short replies.".into(),
+                avatar: Some(upload.to_vec()),
+            };
+            let edit = agent_edit((!existing).then_some(2), (!skip).then_some(draft));
+            db.call(move |c| store::complete_onboarding(c, edit))
+                .await?;
+            drop(db);
+
+            let reopened = Db::open_at(path).await?;
+            assert!(!reopened.needs_onboarding());
+            let saved = reopened
+                .call(|c| store::snapshot(c).map(|s| s.settings))
+                .await?;
+            if skip {
+                assert_eq!(saved.name, initial.name);
+                assert_eq!(saved.system_prompt, initial.system_prompt);
+                let starting = initial.avatar_png.as_deref().unwrap_or(brand::AVATARS[2]);
+                assert_eq!(saved.avatar_png.as_deref(), Some(starting));
+            } else {
+                assert_eq!(saved.name, "Finch");
+                assert_eq!(saved.system_prompt, "Use short replies.");
+                assert_eq!(saved.avatar_png.as_deref(), Some(upload));
+            }
+            assert_eq!(saved.speak_replies, initial.speak_replies);
+        }
+        Ok(())
+    }
 }

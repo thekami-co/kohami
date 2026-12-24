@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Pleat — Sleepy</title>
+  <path fill="#C2CCFF" d="M0 0H256V256H0Z"/>
+  <g transform="rotate(8 128 145)">
+    <path fill="#30234F" d="M9 82Q2 55 26 64L90 86L139 38Q155 22 166 46L181 79L220 65Q246 56 238 83L216 160Q212 172 202 172C202 212 171 235 124 233C76 232 43 209 43 169Q32 167 29 155Z"/>
+    <path fill="#CBA6F7" d="M21 76L120 112L41 154Z M104 92L153 45L187 119Z"/>
+    <path fill="#FAB387" d="M41 154L55 107L120 112Z M153 45L138 101L187 119Z"/>
+    <path fill="#C1FF72" d="M184 92L226 77L206 143Z"/>
+    <path fill="#30234F" d="M42 167C42 123 79 100 121 100C170 100 204 125 204 172L124 209Z"/>
+    <path fill="none" stroke="#FFF5E4" stroke-width="12" stroke-linecap="round" d="M67 152Q84 173 105 152M142 152Q162 173 180 152"/>
+    <g fill="#FAB387">
+      <ellipse cx="78" cy="185" rx="14" ry="8"/>
+      <ellipse cx="169" cy="185" rx="14" ry="8"/>
+      <ellipse cx="123" cy="185" rx="9" ry="11"/>
+    </g>
+  </g>
+  <path fill="#FFF5E4" d="M201 15C187 41 205 54 225 49C216 68 183 62 180 41Q177 20 201 15Z"/>
+</svg>

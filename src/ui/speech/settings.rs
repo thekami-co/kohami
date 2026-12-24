@@ -195,23 +195,19 @@ impl Kohami {
         &self,
         pack: Pack,
         cx: &mut Context<Self>,
-    ) -> Option<(String, Button, InstallProgress)> {
+    ) -> Option<(&'static str, Button, InstallProgress)> {
         let (active, cancel, progress) = self.speech.install.as_ref()?;
         if *active != pack {
             return None;
         }
         let details = if cancel.is_cancelled() {
-            "Cancelling…".into()
+            "Cancelling voice installation…"
         } else {
             match progress.stage {
-                InstallStage::Checking => "Checking files…".into(),
-                InstallStage::Downloading => format!(
-                    "Downloading · {} / {} MB",
-                    progress.received / 1_000_000,
-                    progress.total.div_ceil(1_000_000)
-                ),
-                InstallStage::Loading => "Checking voice support…".into(),
-                InstallStage::Installed => "Finishing installation…".into(),
+                InstallStage::Checking => "Checking voice files…",
+                InstallStage::Downloading => "Downloading voice files…",
+                InstallStage::Loading => "Checking voice support…",
+                InstallStage::Installed => "Finishing voice installation…",
             }
         };
         let button = Button::new(if pack == Pack::Supertonic {
@@ -220,7 +216,11 @@ impl Kohami {
             "cancel-voice-install"
         })
         .label("Cancel")
-        .accessibility_label("Cancel voice installation")
+        .accessibility_label(if pack == Pack::Supertonic {
+            "Cancel spoken replies download"
+        } else {
+            "Cancel voice installation"
+        })
         .disabled(cancel.is_cancelled())
         .on_click(cx.listener(|s, _, _, cx| {
             s.speech.cancel_voice_install();
@@ -233,7 +233,11 @@ impl Kohami {
         let service = self.speech.service.as_ref()?;
         let supertonic = pack == Pack::Supertonic;
         let (details, button) =
-            if let Some((details, button, _)) = self.voice_install_controls(pack, cx) {
+            if let Some((status, button, progress)) = self.voice_install_controls(pack, cx) {
+                let details = match progress_bytes(progress) {
+                    Some(bytes) => format!("{status} {bytes}"),
+                    None => status.to_owned(),
+                };
                 (details, button)
             } else {
                 let ready = service.ready(pack);
@@ -321,7 +325,7 @@ impl Kohami {
                         .on_click(cx.listener(|s, _, w, c| s.section(Section::Updates, w, c))),
                 )
             })
-            .children(self.render_dictation_install(true, p, cx))
+            .children(self.render_dictation_install(DictationSurface::Settings, p, cx))
             .child(
                 div()
                     .flex()

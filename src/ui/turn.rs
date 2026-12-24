@@ -1,9 +1,86 @@
 use super::*;
 use crate::store::Message;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QueuedMessage {
+    page: i64,
+    revision: i64,
+    origin: &'static str,
+}
+
+impl QueuedMessage {
+    fn dispatch(intent: &mut Option<Self>, page: i64, revision: i64, safe: bool) -> Option<Self> {
+        intent
+            .take()
+            .filter(|q| safe && q.page == page && q.revision == revision)
+    }
+}
+impl ChatView {
+    pub(super) fn plain_draft(&self) -> bool {
+        self.attachments.is_empty() && self.folder.is_none() && self.skill.is_none()
+    }
+}
+impl Kohami {
+    pub(super) fn disarm_message(&mut self, cx: &mut Context<Self>) {
+        if self.queued_message.take().is_some() {
+            self.unsent(cx);
+        }
+    }
+    fn unsent(&mut self, cx: &mut Context<Self>) {
+        self.show_toast(
+            ToastKind::Info,
+            "Message not sent. Your draft is still here.",
+            cx,
+        );
+    }
+    pub(super) fn try_send_queued(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.queued_message.is_none() || self.model_selection.pending != 0 {
+            return;
+        }
+        if self.current_model().is_none() {
+            if self.downloads.active.is_none() {
+                self.disarm_message(cx);
+            }
+            return;
+        }
+        let Some(view) = self.chats.get(&self.page) else {
+            self.disarm_message(cx);
+            return;
+        };
+        let safe = view.plain_draft()
+            && !view.draft.trim().is_empty()
+            && self.surface == Surface::Chat
+            && self.modal.is_none()
+            && self.active.is_none()
+            && !self.loading_page
+            && !self.closing
+            && !self.saving_before_close
+            && !self.speech.call_active()
+            && !self.speech.dictating();
+        if let Some(q) =
+            QueuedMessage::dispatch(&mut self.queued_message, self.page, view.revision, safe)
+        {
+            self.start_turn(
+                view.draft.clone(),
+                q.origin,
+                Some(q.revision),
+                None,
+                None,
+                w,
+                cx,
+            );
+        } else {
+            self.unsent(cx);
+        }
+    }
+}
+
 impl Kohami {
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading_page
+            || self.queued_message.is_some()
+            || self.closing
+            || self.saving_before_close
             || self.surface != Surface::Chat
             || self.modal.is_some()
             || self.speech.call_active()
@@ -25,15 +102,26 @@ impl Kohami {
             }
             return;
         }
-        let text = chat.draft.clone();
+        let origin = if self.speech.dictated {
+            "dictated"
+        } else {
+            "typed"
+        };
         let rev = chat.revision;
+        if self.current_model().is_none() && self.downloads.active.is_some() {
+            if chat.plain_draft() && !self.speech.dictating() {
+                self.queued_message.get_or_insert(QueuedMessage {
+                    page: self.page,
+                    revision: rev,
+                    origin,
+                });
+                cx.notify();
+            }
+            return;
+        }
         self.start_turn(
-            text,
-            if self.speech.dictated {
-                "dictated"
-            } else {
-                "typed"
-            },
+            chat.draft.clone(),
+            origin,
             Some(rev),
             None,
             None,
@@ -334,5 +422,26 @@ impl Kohami {
                     .find(|p| p.id() == s.search_provider)
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QueuedMessage;
+    #[test]
+    fn only_dispatch_once_to_original_unedited_chat() {
+        let q = QueuedMessage {
+            page: 3,
+            revision: 4,
+            origin: "dictated",
+        };
+        for (page, rev, safe) in [(2, 4, true), (3, 5, true), (3, 4, false), (3, 4, true)] {
+            let mut slot = Some(q);
+            assert_eq!(
+                QueuedMessage::dispatch(&mut slot, page, rev, safe),
+                (page == 3 && rev == 4 && safe).then_some(q)
+            );
+            assert_eq!(QueuedMessage::dispatch(&mut slot, 3, 4, true), None);
+        }
     }
 }

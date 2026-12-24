@@ -407,8 +407,15 @@ impl Kohami {
                     })),
             ),
             Section::Agent => self.render_agent_settings(p, cx),
-            Section::Models=>col().gap_4().child(heading("Models")).child(sub("Models run through Ollama at 127.0.0.1. Use OLLAMA_NO_CLOUD=1 to disable cloud features in Ollama.",p))
-                .child(self.render_models(p,cx)).children(self.model_status(p,cx)),
+            Section::Models => {
+                let (title, intro) = if self.ollama_check == OllamaCheck::Checked(LocalStatus::Running) {
+                    MODEL_COPY
+                } else {
+                    ("Models", "Ollama runs models on this computer.")
+                };
+                col().gap_4().child(heading(title)).child(sub(intro, p))
+                    .child(self.render_ollama_setup(p, cx))
+            }
             Section::Memory=>col().gap_4().child(row().justify_between().child(heading("Memory")).child(primary("add-memory","Add memory").icon(Icon::empty().path("icons/plus.svg")).on_click(cx.listener(|s,_,w,c|s.open_modal(Modal::Memory(None),w,c)))))
                 .child(sub("Saved memories are stored locally in kohami.memory.txt.", p))
                 .child(card(p).child(setting(p,"Memory in chat","Kohami can recall saved facts and suggest new memories for you to review. Turning this off keeps saved entries.",toggle("memory-enabled","Memory in chat",s.memory_enabled,p).on_click(cx.listener(|s,_,w,c|s.toggle_memory(w,c))))))
@@ -544,7 +551,6 @@ impl Kohami {
             Modal::Memory(previous)=>(if previous.is_some(){"Edit memory"}else{"Add memory"},"Saved facts can be recalled across chats on this device.".into(),"Save",true,"Memory text"),
             Modal::DeleteMemory(..)=>("Delete memory?","This fact will no longer be recalled. Existing transcripts won’t change.".into(),"Delete memory",false,""),
             Modal::ClearMemory=>("Clear all memories?","This permanently removes all saved facts. Your chats aren’t affected.".into(),"Clear memories",false,""),
-            Modal::InstallModel=>("Install Qwen3 1.7B?","Ollama will download about 1.4 GB from ollama.com. Make sure it has at least 2 GB of free disk space. No message will be sent automatically.".into(),"Install",false,""),
             Modal::EnableWeb=>("Enable web search?",format!("Models with tools can suggest searches. You review each query before it’s sent to {}.",self.provider().label()),"Enable",false,""),
             Modal::BraveKey=>("Set Brave API key","Store the key in your OS keyring, or keep it only until Kohami closes. Setting a key does not turn on web search.".into(),"Save to keyring",true,"Brave API key"),
             Modal::Close=>("Discard unsent images?","Text drafts are saved, but unsent images will be lost.".into(),"Discard and close",false,""),

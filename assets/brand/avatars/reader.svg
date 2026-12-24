@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Pleat — Reader</title>
+  <path fill="#FFD1B3" d="M0 0H256V256H0Z"/>
+  <path fill="#30234F" d="M12 66Q4 38 30 48L95 71L146 19Q161 5 172 28L188 63L227 49Q253 40 245 67L221 153Q217 165 207 165C207 207 173 233 126 231C77 229 45 203 45 161Q35 159 32 147Z"/>
+  <path fill="#CBA6F7" d="M25 60L126 96L44 145Z M110 76L159 26L194 105Z"/>
+  <path fill="#FAB387" d="M44 145L60 91L126 96Z M159 26L143 87L194 105Z"/>
+  <path fill="#C1FF72" d="M191 76L232 61L212 130Z"/>
+  <path fill="#30234F" d="M44 156C44 108 83 84 124 84C173 84 209 112 209 162L126 206Z"/>
+  <g fill="none" stroke="#CBA6F7" stroke-width="8" stroke-linecap="round">
+    <circle cx="86" cy="144" r="32"/>
+    <circle cx="168" cy="144" r="32"/>
+    <path d="M118 144Q127 137 136 144M54 141L44 138M200 141L211 138"/>
+  </g>
+  <g fill="#FFF5E4">
+    <ellipse cx="91" cy="148" rx="11.5" ry="17"/>
+    <ellipse cx="163" cy="148" rx="11.5" ry="17"/>
+  </g>
+  <g fill="#FAB387">
+    <ellipse cx="82" cy="190" rx="12" ry="6"/>
+    <ellipse cx="172" cy="190" rx="12" ry="6"/>
+    <path d="M112 183Q110 177 117 179Q127 183 137 179Q144 177 142 183C137 197 117 197 112 183Z"/>
+  </g>
+</svg>

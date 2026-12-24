@@ -1,4 +1,7 @@
+pub(crate) mod install;
+
 use crate::completion::{self, ChatModel};
+use crate::recommendations::Candidate;
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt, stream};
 use rig_core::{
@@ -12,7 +15,6 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 const BASE: &str = "http://127.0.0.1:11434";
-pub const SMALL_MODEL: &str = "qwen3:1.7b";
 const MAX_LINE: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,7 +24,11 @@ pub(crate) enum LocalStatus {
     NotFound,
 }
 
-fn installation_found() -> bool {
+fn installation_found() -> Result<bool> {
+    Ok(install::managed()?.is_some() || external_installation_found())
+}
+
+fn external_installation_found() -> bool {
     let command = if cfg!(windows) {
         "ollama.exe"
     } else {
@@ -90,6 +96,38 @@ fn local(name: &str, model: Option<&str>, host: Option<&str>) -> bool {
         && !name.ends_with("-cloud")
 }
 
+pub(crate) fn valid_pull_tag(tag: &str) -> bool {
+    let Some((family, variant)) = tag.split_once(':') else {
+        return false;
+    };
+    let valid = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    valid(family)
+        && valid(variant)
+        && variant.bytes().any(|b| b.is_ascii_digit())
+        && local(tag, None, None)
+        && !tag.split([':', '-', '.', '_']).any(|word| {
+            ["cloud", "remote", "latest"]
+                .iter()
+                .any(|s| word.eq_ignore_ascii_case(s))
+        })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PullOutcome {
+    Installed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PullProgress {
+    pub(crate) status: String,
+    pub(crate) bytes: Option<(u64, u64)>,
+}
+
 impl Tag {
     fn local(&self) -> bool {
         local(
@@ -118,39 +156,45 @@ impl Ollama {
         })
     }
 
-    pub(crate) async fn local_status(&self) -> LocalStatus {
+    pub(crate) async fn local_status(&self) -> Result<LocalStatus> {
+        Ok(if self.running().await? {
+            LocalStatus::Running
+        } else if tokio::task::spawn_blocking(installation_found).await?? {
+            LocalStatus::Installed
+        } else {
+            LocalStatus::NotFound
+        })
+    }
+
+    async fn running(&self) -> Result<bool> {
         #[derive(Deserialize)]
         struct Version {
             version: String,
         }
 
-        let running = async {
-            let reply = self
-                .http
-                .get(format!("{BASE}/api/version"))
-                .timeout(Duration::from_millis(800))
-                .send()
-                .await?;
-            Ok::<_, reqwest::Error>(
-                !reply
-                    .error_for_status()?
-                    .json::<Version>()
-                    .await?
-                    .version
-                    .trim()
-                    .is_empty(),
-            )
+        let reply = self
+            .http
+            .get(format!("{BASE}/api/version"))
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await;
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                let error = anyhow::Error::new(error);
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+                }) {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
         };
-        if running.await.unwrap_or(false) {
-            LocalStatus::Running
-        } else if tokio::task::spawn_blocking(installation_found)
-            .await
-            .unwrap_or(false)
-        {
-            LocalStatus::Installed
-        } else {
-            LocalStatus::NotFound
-        }
+        let version = reply.error_for_status()?.json::<Version>().await?;
+        ensure!(!version.version.trim().is_empty(), "Missing Ollama version");
+        Ok(true)
     }
 
     async fn tags(&self) -> Result<Vec<Tag>> {
@@ -275,54 +319,18 @@ impl Ollama {
             .context("This model can't be used for local chat. Choose another model.")
     }
 
-    pub async fn pull_small(
+    pub(crate) async fn pull(
         &self,
+        candidate: &Candidate,
         cancel: &CancellationToken,
-        mut on_progress: impl FnMut(String),
-    ) -> Result<()> {
+        mut on_progress: impl FnMut(PullProgress),
+    ) -> Result<PullOutcome> {
         let response = tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            result = self.http.post(format!("{BASE}/api/pull")).json(&json!({"model":SMALL_MODEL,"stream":true})).send() => result?,
+            biased;
+            _ = cancel.cancelled() => return Ok(PullOutcome::Cancelled),
+            result = self.http.post(format!("{BASE}/api/pull")).json(&json!({"model":candidate.tag(),"stream":true})).send() => result?,
         }.error_for_status()?;
-        let mut bytes = response.bytes_stream();
-        let mut lines = Lines::default();
-        let update = |line: &[u8], on_progress: &mut dyn FnMut(String)| -> Result<bool> {
-            let v: Value = serde_json::from_slice(line)?;
-            if let Some(e) = v["error"].as_str() {
-                bail!("{e}");
-            }
-            let status = v["status"].as_str().unwrap_or("Downloading");
-            if let (Some(done), Some(total)) = (v["completed"].as_u64(), v["total"].as_u64()) {
-                on_progress(format!(
-                    "{status} · {} / {} MB",
-                    done / 1_000_000,
-                    total / 1_000_000
-                ));
-            } else {
-                on_progress(status.into());
-            }
-            Ok(status == "success")
-        };
-        loop {
-            let chunk = tokio::select! { _ = cancel.cancelled() => return Ok(()), chunk = bytes.next() => chunk };
-            let mut done = false;
-            match chunk {
-                Some(chunk) => lines.push(&chunk?, |line| {
-                    done |= update(line, &mut on_progress)?;
-                    Ok(())
-                })?,
-                None => {
-                    lines.finish(|line| {
-                        done |= update(line, &mut on_progress)?;
-                        Ok(())
-                    })?;
-                    ensure!(done, "Model download ended before completion");
-                }
-            }
-            if done {
-                return Ok(());
-            }
-        }
+        pull_stream(response.bytes_stream(), cancel, &mut on_progress).await
     }
 
     pub(crate) fn completion_model(&self, model: &Model) -> ChatModel {
@@ -368,6 +376,17 @@ impl Ollama {
 }
 
 impl Model {
+    #[cfg(test)]
+    pub(crate) fn fixture(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            vision: false,
+            tools: false,
+            reasoning: vec![],
+            thinking: false,
+            context: 4096,
+        }
+    }
     pub(crate) fn brief_chat_params(&self) -> Value {
         let think = self.thinking.then(|| {
             self.reasoning
@@ -394,6 +413,52 @@ impl Model {
 
     pub fn input_budget(&self) -> usize {
         self.context.saturating_sub(self.output_reserve() + 64)
+    }
+}
+
+async fn pull_stream<B: AsRef<[u8]>>(
+    chunks: impl futures::Stream<Item = reqwest::Result<B>>,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(PullProgress),
+) -> Result<PullOutcome> {
+    futures::pin_mut!(chunks);
+    let mut lines = Lines::default();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(PullOutcome::Cancelled),
+            chunk = chunks.next() => chunk.transpose()?,
+        };
+        let mut done = false;
+        let update = |line: &[u8]| -> Result<()> {
+            let v: Value = serde_json::from_slice(line)?;
+            if let Some(error) = v["error"].as_str() {
+                bail!("{error}");
+            }
+            let status = v["status"].as_str().unwrap_or("Downloading");
+            done = status == "success";
+            if !done {
+                on_progress(PullProgress {
+                    status: status.into(),
+                    bytes: v["completed"]
+                        .as_u64()
+                        .zip(v["total"].as_u64())
+                        .filter(|&(_, total)| total > 0),
+                });
+            }
+            Ok(())
+        };
+        match &chunk {
+            Some(bytes) => lines.push(bytes.as_ref(), update)?,
+            None => lines.finish(update)?,
+        }
+        if cancel.is_cancelled() {
+            return Ok(PullOutcome::Cancelled);
+        }
+        if done {
+            return Ok(PullOutcome::Installed);
+        }
+        ensure!(chunk.is_some(), "Model download ended before completion");
     }
 }
 
@@ -450,6 +515,72 @@ mod tests {
         lines.push(&data.as_bytes()[split..], &mut record).unwrap();
         lines.finish(record).unwrap();
         assert_eq!(statuses, ["日本", "success"]);
+    }
+
+    #[tokio::test]
+    async fn pull_tracks_layers_and_requires_uncancelled_success() -> Result<()> {
+        let cancel = CancellationToken::new();
+        let mut progress = Vec::new();
+        let chunks = [
+            Ok("{\"completed\":1,\"total\":4}\n{\"completed\":2,\"to"),
+            Ok("tal\":9}\n{\"completed\":0,\"total\":0}\n{\"status\":\"success\"}"),
+        ];
+        assert_eq!(
+            pull_stream(stream::iter(chunks), &cancel, |p| progress.push(p.bytes)).await?,
+            PullOutcome::Installed
+        );
+        assert_eq!(progress, [Some((1, 4)), Some((2, 9)), None]);
+        for input in [
+            "",
+            "{\"status\":\"starting\"}\n",
+            "{\"error\":\"offline\"}\n{\"status\":\"success\"}",
+            "{",
+        ] {
+            assert!(
+                pull_stream(stream::iter([Ok(input)]), &cancel, |_| {})
+                    .await
+                    .is_err()
+            );
+        }
+        let payload = "{}\n{\"status\":\"success\"}\n";
+        assert_eq!(
+            pull_stream(stream::iter([Ok(payload)]), &cancel, |_| cancel.cancel()).await?,
+            PullOutcome::Cancelled
+        );
+        assert_eq!(
+            pull_stream(
+                stream::pending::<reqwest::Result<String>>(),
+                &cancel,
+                |_| {}
+            )
+            .await?,
+            PullOutcome::Cancelled
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn requires_explicit_local_library_tags() {
+        for bad in [
+            "",
+            "foo",
+            ":7b",
+            "m:",
+            "m:latest",
+            "m:7b-cloud",
+            "cloud:1b",
+            "m:remote-1b",
+            "m:é2",
+            "local/m:1b",
+            ".m:2",
+            "m:-2",
+            "m:2:3",
+            "m:2 b",
+            "m:2\n",
+        ] {
+            assert!(!valid_pull_tag(bad), "{bad}");
+        }
+        assert!(valid_pull_tag("a.b-c_d:1.5b-q4_K"));
     }
 
     #[test]

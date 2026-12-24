@@ -159,6 +159,36 @@ impl<'a> TurnActions<'a> {
                     .await;
                 Ok(file_output(result))
             }
+            ToolCall::Change(change) => {
+                let folder = req.folder.clone().context("Attach a folder first")?;
+                let binding = WriteBinding {
+                    page_id: req.page,
+                    turn_id: req.id,
+                    call_id: seq,
+                };
+                let grant = folder.clone();
+                let (pending, review) =
+                    tokio::task::spawn_blocking(move || grant.preview_change(binding, change))
+                        .await??;
+                ensure!(
+                    matches!(
+                        self.approval(Decision::File(review), None).await,
+                        Reply::Approve
+                    ),
+                    "User did not approve the change"
+                );
+                let cancel = req.cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    ensure!(!cancel.is_cancelled(), "Turn stopped");
+                    folder.approve_change(binding, pending)
+                })
+                .await??;
+                let _ = self
+                    .tx
+                    .send(Event::Activity("Applied approved file change".into()))
+                    .await;
+                Ok("Applied approved file change".into())
+            }
             ToolCall::WriteFile { path, content } => {
                 let folder = req.folder.clone().context("Choose a folder first")?;
                 let binding = WriteBinding {
@@ -313,6 +343,46 @@ enum MemoryChange<T> {
 mod tests {
     use super::*;
     use crate::chat::tests::{memory_request, next_event};
+
+    #[tokio::test]
+    async fn file_commands_wait_for_approval_and_honor_rejection() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut req = memory_request();
+        req.folder = Some(std::sync::Arc::new(crate::tools::files::FileGrant::open(
+            req.page,
+            folder.path(),
+        )?));
+        let profile = tempfile::tempdir()?;
+        let db = Db::open_at(profile.path().join("chat.sqlite3")).await?;
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut sources = Vec::new();
+        let mut actions = TurnActions::new(&req, &db, &tx, &mut sources);
+        let path = folder.path().join("file.zip");
+        std::fs::write(&path, b"data")?;
+        for approved in [false, true] {
+            let call = crate::tools::file_command("rm file.zip")?;
+            let (result, ()) = tokio::join!(actions.execute(call, 1), async {
+                let Event::Decision(Decision::File(review), reply) = next_event(&mut rx).await
+                else {
+                    panic!("Expected review")
+                };
+                assert!(review.diff.contains("file.zip"));
+                assert!(path.exists());
+                assert!(
+                    reply
+                        .send(if approved {
+                            Reply::Approve
+                        } else {
+                            Reply::Reject
+                        })
+                        .is_ok()
+                );
+            });
+            assert_eq!(result.is_ok(), approved);
+            assert_eq!(path.exists(), !approved);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn memory_suggestion_requires_current_evidence_and_saves_only_the_reviewed_fact()

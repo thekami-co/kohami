@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Pleat — Wink</title>
+  <path fill="#E6D6FE" d="M0 0H256V256H0Z"/>
+  <g transform="rotate(-4 128 145)">
+    <path fill="#30234F" d="M13 67Q4 39 31 48L92 70L143 21Q158 6 169 28L186 63L227 48Q251 39 244 65L219 153Q215 166 205 166C205 208 172 233 125 231C76 230 46 204 46 161Q35 159 33 147Z"/>
+    <path fill="#CBA6F7" d="M26 60L123 95L45 145Z M107 75L156 27L191 104Z"/>
+    <path fill="#FAB387" d="M45 145L59 91L123 95Z M156 27L140 86L191 104Z"/>
+    <path fill="#C1FF72" d="M189 76L231 60L210 129Z"/>
+    <path fill="#30234F" d="M45 157C45 109 83 84 123 84C172 84 207 113 207 162L125 205Z"/>
+    <ellipse fill="#FFF5E4" cx="92" cy="145" rx="17" ry="25"/>
+    <path fill="none" stroke="#FFF5E4" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" d="M178 134L146 149L176 157"/>
+    <path fill="none" stroke="#FAB387" stroke-width="9" stroke-linecap="round" d="M112 180Q125 196 141 178"/>
+    <g fill="#FAB387">
+      <ellipse cx="76" cy="180" rx="14" ry="8"/>
+      <ellipse cx="175" cy="178" rx="14" ry="8"/>
+    </g>
+  </g>
+</svg>

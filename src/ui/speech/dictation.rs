@@ -1,5 +1,56 @@
 use super::*;
-use gpui_kit::base::Disableable as _;
+use gpui_kit::{base::Disableable as _, component::live_region::LiveRegion};
+
+const DOWNLOAD_ERROR: &str =
+    "Couldn’t download voice input. Check your connection and free space, then retry.";
+
+enum DictationView<'a> {
+    Running(&'a CancellationToken, InstallProgress),
+    Ready,
+    Offer {
+        download: u64,
+        disk: u64,
+        action: DictationAction,
+    },
+    Unavailable(&'a str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DictationAction {
+    Download,
+    Repair,
+    Retry,
+}
+
+impl DictationInstall {
+    fn view<'a>(
+        &'a self,
+        surface: DictationSurface,
+        ready: bool,
+        offer: impl FnOnce() -> &'a Result<(u64, u64), String>,
+    ) -> Option<DictationView<'a>> {
+        if let Self::Running { cancel, progress } = self {
+            return Some(DictationView::Running(cancel, *progress));
+        }
+        match surface {
+            DictationSurface::Composer => return None,
+            DictationSurface::Onboarding if ready => return Some(DictationView::Ready),
+            _ => {}
+        }
+        Some(match offer().as_ref() {
+            Ok(&(download, disk)) => DictationView::Offer {
+                download,
+                disk,
+                action: match self {
+                    Self::Cancelled | Self::Failed(_) => DictationAction::Retry,
+                    _ if ready => DictationAction::Repair,
+                    _ => DictationAction::Download,
+                },
+            },
+            Err(message) => DictationView::Unavailable(message),
+        })
+    }
+}
 
 impl Kohami {
     pub(in crate::ui) fn install_dictation(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -67,12 +118,8 @@ impl Kohami {
                             DictationInstall::Installed => {
                                 s.show_toast(ToastKind::Success, "Voice input installed.", cx);
                             }
-                            DictationInstall::Failed(error) => {
-                                s.show_toast(
-                                    ToastKind::Error,
-                                    format!("Couldn’t install voice input: {error}"),
-                                    cx,
-                                );
+                            DictationInstall::Failed(_) => {
+                                s.show_toast(ToastKind::Error, DOWNLOAD_ERROR, cx);
                             }
                             _ => {}
                         }
@@ -240,32 +287,42 @@ impl Kohami {
 
     pub(in crate::ui) fn render_dictation_install(
         &self,
-        settings: bool,
+        surface: DictationSurface,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if !settings && !self.speech.dictation_installing() {
-            return None;
-        }
+        let install = &self.speech.dictation_install;
         let ready = self.speech.dictation_ready();
-        let text: SharedString;
+        let view = install.view(surface, ready, || self.speech.dictation_offer())?;
+        let setup = surface == DictationSurface::Onboarding;
+        let title = if setup {
+            "Dictate messages"
+        } else {
+            "Voice input"
+        };
         let mut action = None;
-        let mut error = None;
         let mut progress_bar = None;
-        let mut bytes = None;
-        match &self.speech.dictation_install {
-            DictationInstall::Idle | DictationInstall::Installed if ready => {
-                text = "Ready. Use the microphone in chat to dictate an editable draft.".into();
-            }
-            DictationInstall::Idle | DictationInstall::Installed => {
-                text =
-                    "Dictate an editable draft without sending microphone audio off this device."
-                        .into();
-            }
-            DictationInstall::Running { cancel, progress } => {
-                text = if cancel.is_cancelled() {
-                    "Cancelling…"
+        let mut detail = None;
+        let mut error = None;
+        let text = match view {
+            DictationView::Running(cancel, progress) => {
+                detail = progress_bytes(progress);
+                progress_bar = crate::ui::render::install_progress_bar(progress, p);
+                if cancel.is_cancelled() {
+                    "Cancelling voice input download…"
                 } else {
+                    action = Some(
+                        Button::new("cancel-dictation-download")
+                            .ghost()
+                            .when(setup, |b| b.h(px(36.)).px_3())
+                            .when(!setup, |b| b.small())
+                            .label(if setup { "Cancel" } else { "Cancel download" })
+                            .accessibility_label("Cancel voice input download")
+                            .on_click(cx.listener(|s, _, _, c| {
+                                s.speech.cancel_dictation_install();
+                                c.notify();
+                            })),
+                    );
                     match progress.stage {
                         InstallStage::Checking => "Checking voice input files…",
                         InstallStage::Downloading => "Downloading the voice input model…",
@@ -273,107 +330,79 @@ impl Kohami {
                         InstallStage::Installed => "Voice input installed.",
                     }
                 }
-                .into();
-                if progress.total != 0 || progress.received != 0 {
-                    bytes = Some(if progress.total > 0 {
-                        format!(
-                            "{} / {} downloaded",
-                            download_size(progress.received),
-                            download_size(progress.total),
-                        )
-                    } else {
-                        format!("{} downloaded", download_size(progress.received))
-                    });
+            }
+            DictationView::Ready => "Ready. Use the microphone in chat to dictate a draft.",
+            DictationView::Unavailable(message) => {
+                if !setup {
+                    error = Some(message);
                 }
-                progress_bar = crate::ui::render::install_progress_bar(*progress, p);
-                if !cancel.is_cancelled() {
-                    action = Some(
-                        Button::new("cancel-dictation-download")
-                            .ghost()
-                            .small()
-                            .label("Cancel download")
-                            .on_click(cx.listener(|s, _, _, c| {
-                                s.speech.cancel_dictation_install();
-                                c.notify();
-                            })),
-                    );
+                "Voice input isn’t available right now."
+            }
+            DictationView::Offer {
+                download,
+                disk,
+                action: kind,
+            } => {
+                if !ready {
+                    detail = Some(dictation_size(download, disk));
                 }
-            }
-            DictationInstall::Cancelled => {
-                text = "Download cancelled. You can retry whenever you’re ready.".into();
-            }
-            DictationInstall::Failed(message) => {
-                text =
-                    "Voice input couldn’t be set up. Check the details below, then retry.".into();
-                error = Some(message.clone());
-            }
-        }
-        let size = if !self.speech.dictation_installing() {
-            match self.speech.dictation_offer() {
-                Ok((download, disk)) => {
-                    let retry = matches!(
-                        self.speech.dictation_install,
-                        DictationInstall::Cancelled | DictationInstall::Failed(_)
-                    );
-                    action = Some(
-                        Button::new("download-dictation")
-                            .disabled(self.updates.updating_voice())
-                            .when(ready && !retry, |b| b.ghost())
-                            .when(!ready || retry, |b| b.primary())
-                            .small()
-                            .label(if retry {
-                                "Retry download"
-                            } else if ready {
-                                "Repair voice input"
+                let (label, accessible) = match kind {
+                    DictationAction::Download => ("Download voice input", "Download voice input"),
+                    DictationAction::Repair => ("Repair voice input", "Repair voice input"),
+                    DictationAction::Retry => ("Retry download", "Retry download of voice input"),
+                };
+                action = Some(
+                    Button::new("download-dictation")
+                        .disabled(self.updates.updating_voice() || (setup && self.saving_settings))
+                        .when(setup, |b| b.outline().h(px(36.)).px_3())
+                        .when(!setup, |b| {
+                            if kind == DictationAction::Repair {
+                                b.ghost().small()
                             } else {
-                                "Download voice input"
-                            })
-                            .on_click(cx.listener(|s, _, w, c| s.install_dictation(w, c))),
-                    );
-                    (!ready).then(|| dictation_size(*download, *disk))
+                                b.primary().small()
+                            }
+                        })
+                        .label(label)
+                        .accessibility_label(accessible)
+                        .on_click(cx.listener(|s, _, w, c| s.install_dictation(w, c))),
+                );
+                if let DictationInstall::Failed(message) = install {
+                    error = Some(if setup { DOWNLOAD_ERROR } else { message });
                 }
-                Err(offer_error) => {
-                    if error.is_none() {
-                        error = Some(offer_error.clone());
+                match install {
+                    DictationInstall::Cancelled => {
+                        "Download cancelled. You can retry whenever you’re ready."
                     }
-                    None
+                    _ if setup => {
+                        "Speak instead of typing. Review and edit the text before sending."
+                    }
+                    DictationInstall::Failed(_) => {
+                        "Voice input couldn’t be set up. Check the details below, then retry."
+                    }
+                    _ if ready => "Ready. Use the microphone in chat to dictate an editable draft.",
+                    _ => {
+                        "Dictate an editable draft without sending microphone audio off this device."
+                    }
                 }
             }
-        } else {
-            None
         };
         Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(p.line)
-                .bg(p.surface)
+            voice_section(title, action, p)
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Voice input"),
-                        )
-                        .children(action),
+                    LiveRegion::new("dictation-install-status", text)
+                        .text_size(px(13.))
+                        .text_color(p.muted),
                 )
-                .child(div().text_size(px(13.)).text_color(p.muted).child(text))
                 .children(progress_bar)
-                .when_some(size.or(bytes), |d, detail| {
-                    d.child(div().text_size(px(12.)).text_color(p.muted).child(detail))
+                .when_some(detail, |d, text| {
+                    d.child(div().text_size(px(12.)).text_color(p.muted).child(text))
                 })
                 .when_some(error, |d, message| {
-                    d.child(div().text_size(px(13.)).text_color(p.danger).child(message))
+                    d.child(
+                        LiveRegion::new("dictation-install-error", message.to_owned())
+                            .text_size(px(13.))
+                            .text_color(p.danger),
+                    )
                 }),
         )
     }
@@ -385,4 +414,123 @@ fn dictation_size(download: u64, disk: u64) -> String {
         download_size(download),
         download_size(disk)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::v1::test;
+
+    #[test]
+    fn only_settings_offers_repair_and_composer_only_shows_progress() {
+        let idle = DictationInstall::Idle;
+        let offer = Ok((12, 34));
+        assert!(matches!(
+            idle.view(DictationSurface::Onboarding, false, || &offer),
+            Some(DictationView::Offer {
+                download: 12,
+                disk: 34,
+                action: DictationAction::Download,
+            })
+        ));
+        assert!(matches!(
+            idle.view(DictationSurface::Settings, true, || &offer),
+            Some(DictationView::Offer {
+                action: DictationAction::Repair,
+                ..
+            })
+        ));
+        for state in [idle, DictationInstall::Installed] {
+            assert!(matches!(
+                state.view(DictationSurface::Onboarding, true, || unreachable!()),
+                Some(DictationView::Ready)
+            ));
+            assert!(
+                state
+                    .view(DictationSurface::Composer, false, || unreachable!())
+                    .is_none()
+            );
+        }
+        let unavailable = Err("unavailable".to_owned());
+        assert!(matches!(
+            DictationInstall::Idle.view(DictationSurface::Onboarding, false, || &unavailable),
+            Some(DictationView::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn retry_after_failure_or_cancel_does_not_require_a_second_feature() {
+        let offer = Ok((7, 9));
+        for state in [
+            DictationInstall::Failed("offline".into()),
+            DictationInstall::Cancelled,
+        ] {
+            assert!(matches!(
+                state.view(DictationSurface::Onboarding, false, || &offer),
+                Some(DictationView::Offer {
+                    action: DictationAction::Retry,
+                    ..
+                })
+            ));
+            assert!(
+                state
+                    .view(DictationSurface::Composer, false, || unreachable!())
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn inspecting_offers_does_not_start_downloads_or_audio() {
+        let unavailable = Speech::with_service(None);
+        assert!(unavailable.local_voice_offer().is_err());
+        assert!(unavailable.dictation_offer().is_err());
+        let profile = tempfile::tempdir().unwrap();
+        let speech = Speech::with_service(Some(Voice::new(profile.path().to_owned())));
+        let (input, input_disk) = speech.dictation_offer().as_ref().unwrap();
+        let (output, output_disk) = speech.local_voice_offer().unwrap();
+        assert!(*input > 0 && input_disk >= input);
+        assert!(output > 0 && output_disk >= output);
+        assert!(!speech.voice_chosen());
+        assert!(!speech.active());
+    }
+
+    #[test]
+    fn cancelling_either_download_leaves_the_other_selected() {
+        for cancel_input in [true, false] {
+            let mut speech = Speech::with_service(None);
+            assert!(!speech.voice_chosen());
+            let input = CancellationToken::new();
+            let output = CancellationToken::new();
+            let progress = InstallProgress::default();
+            speech.dictation_install = DictationInstall::Running {
+                cancel: input.clone(),
+                progress,
+            };
+            assert!(speech.voice_chosen());
+            speech.install = Some((Pack::Supertonic, output.clone(), progress));
+            for surface in [
+                DictationSurface::Onboarding,
+                DictationSurface::Composer,
+                DictationSurface::Settings,
+            ] {
+                assert!(matches!(
+                    speech
+                        .dictation_install
+                        .view(surface, false, || unreachable!()),
+                    Some(DictationView::Running(..))
+                ));
+            }
+            if cancel_input {
+                speech.cancel_dictation_install();
+                speech.dictation_install = DictationInstall::Cancelled;
+            } else {
+                speech.cancel_voice_install();
+                speech.install = None;
+            }
+            assert_eq!(input.is_cancelled(), cancel_input);
+            assert_eq!(output.is_cancelled(), !cancel_input);
+            assert!(speech.voice_chosen());
+        }
+    }
 }

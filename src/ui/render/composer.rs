@@ -17,6 +17,8 @@ impl Kohami {
         let generating = self.active.as_ref().is_some_and(|a| a.page == owner);
         let weak = cx.weak_entity();
         let call = self.speech.call_active();
+        let waiting = self.current_model().is_none() && self.downloads.active.is_some();
+        let queue = waiting && view.plain_draft();
         let dictation = self.speech.dictation_status();
         let cannot_see =
             !view.attachments.is_empty() && self.current_model().is_some_and(|m| !m.vision);
@@ -52,6 +54,31 @@ impl Kohami {
                 )
             });
             editor = editor.child(row().flex_wrap().children(previews));
+        }
+        if self.queued_message.is_some() {
+            editor = editor.child(
+                row()
+                    .justify_between()
+                    .child(LiveRegion::new(
+                        "queued-message",
+                        "Queued · Sends when a model is ready",
+                    ))
+                    .child(
+                        label("cancel-queued", "Cancel").on_click(cx.listener(|s, _, _, c| {
+                            s.queued_message = None;
+                            c.notify();
+                        })),
+                    ),
+            );
+        } else if waiting {
+            editor = editor.child(sub(
+                if queue {
+                    "Press Enter to send automatically when the first model is ready."
+                } else {
+                    "Press Send when a compatible model is ready."
+                },
+                p,
+            ));
         }
         if cannot_see {
             editor = editor.child(
@@ -173,22 +200,28 @@ impl Kohami {
                                     c.notify();
                                 }))
                         } else {
-                            icon("send-message", "icons/arrow-up.svg", "Send")
-                                .primary()
-                                .w(px(32.))
-                                .h(px(32.))
-                                .disabled(
-                                    view.draft.trim().is_empty() && view.attachments.is_empty()
-                                        || cannot_see,
-                                )
-                                .on_click(cx.listener(|s, _, w, c| {
-                                    s.focus_composer(w, c);
-                                    s.submit(w, c);
-                                }))
+                            icon(
+                                "send-message",
+                                "icons/arrow-up.svg",
+                                if queue { "Queue message" } else { "Send" },
+                            )
+                            .primary()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .disabled(
+                                view.draft.trim().is_empty() && view.attachments.is_empty()
+                                    || cannot_see
+                                    || self.queued_message.is_some()
+                                    || (waiting && !queue),
+                            )
+                            .on_click(cx.listener(|s, _, w, c| {
+                                s.focus_composer(w, c);
+                                s.submit(w, c);
+                            }))
                         })
                     })),
             )
-            .children(self.render_dictation_install(false, p, cx))
+            .children(self.render_dictation_install(speech::DictationSurface::Composer, p, cx))
             .when(call, |e| e.child(self.render_call(p, cx)))
     }
 
@@ -393,6 +426,7 @@ impl Kohami {
                         )
                         .on_click(cx.listener(move |s, _, w, c| {
                             if let Some(v) = s.chats.get_mut(&owner) {
+                                s.queued_message = None;
                                 v.skill = Some(name.clone());
                             }
                             s.panel = Panel::None;

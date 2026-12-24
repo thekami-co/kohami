@@ -50,6 +50,45 @@ fn downloads_folder_is_recognized_without_matching_unrelated_words() {
     assert!(mentions_downloads("What's in Downloads?"));
     assert!(!mentions_downloads("Can you download a file?"));
     assert!(!mentions_downloads("List the downloads_backup folder"));
+    for prompt in [
+        "list my download folder",
+        "Can you list all files in my Downloads?",
+        "What's in Downloads?",
+    ] {
+        assert!(asks_to_list_downloads(prompt));
+    }
+    assert!(!asks_to_list_downloads(
+        "list my downloads and organize them"
+    ));
+}
+
+#[test]
+fn downloads_listing_uses_the_native_root_only_for_explicit_list_requests() -> Result<()> {
+    for text in [
+        "list my download folder",
+        "/ls Downloads",
+        r#"/DIR "Downloads\""#,
+        "/Get-ChildItem  downloads/",
+        "/dir Downloads",
+    ] {
+        let mut command = direct_command(text)?.unwrap();
+        assert!(resolve_downloads_listing(&mut command), "{text}");
+        assert_eq!(command, ToolCall::ListFiles { path: ".".into() });
+    }
+    for text in [
+        "/dir",
+        "/type Downloads",
+        "/move a b",
+        "/del Downloads",
+        "/ls ./Downloads",
+        r"/dir Backup\Downloads",
+    ] {
+        let mut command = direct_command(text)?.unwrap();
+        assert!(!resolve_downloads_listing(&mut command), "{text}");
+    }
+    assert!(direct_command("/dir /s").is_err());
+    assert!(direct_command("/unknown help")?.is_none());
+    Ok(())
 }
 
 fn save_exchange(
@@ -128,6 +167,7 @@ async fn rig_evicts_whole_saved_pairs_to_replay_reviewed_file_actions() -> Resul
     let current = Message::user(req.text.clone());
     let tool_cost = 400;
     let context = ChatContext {
+        command: None,
         completion,
         params: json!({}),
         brief_params: json!({}),
@@ -325,6 +365,7 @@ async fn check_search_turn(
     replies.push(model_text("Answered locally."));
     let (completion, server) = completion::tests::ollama_fixture(replies).await?;
     let context = ChatContext {
+        command: None,
         completion,
         params: serde_json::json!({}),
         brief_params: serde_json::json!({"think": false}),
@@ -432,6 +473,7 @@ async fn rig_replays_reviewed_tool_results_and_disables_tools_at_the_limit() -> 
     ])
     .await?;
     let context = ChatContext {
+        command: None,
         completion,
         params: json!({"think": false, "options": {"num_ctx": 8192}}),
         brief_params: json!({"think": false, "options": {"num_ctx": 8192}}),

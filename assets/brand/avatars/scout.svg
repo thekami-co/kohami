@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Pleat — Scout</title>
+  <path fill="#FFC6DC" d="M0 0H256V256H0Z"/>
+  <g transform="rotate(4 128 145)">
+    <path fill="#30234F" d="M8 65Q0 37 26 47L91 70L142 18Q157 4 168 27L184 62L223 48Q249 39 241 66L217 152Q213 164 203 164C203 206 169 232 122 230C73 228 41 202 41 160Q31 158 28 146Z"/>
+    <path fill="#CBA6F7" d="M21 59L122 95L40 144Z M106 75L155 25L190 104Z"/>
+    <path fill="#FAB387" d="M40 144L56 90L122 95Z M155 25L139 86L190 104Z"/>
+    <path fill="#C1FF72" d="M187 75L228 60L208 129Z"/>
+    <path fill="#30234F" d="M40 155C40 107 79 83 120 83C169 83 205 111 205 161L122 205Z"/>
+    <path fill="none" stroke="#CBA6F7" stroke-width="8" stroke-linecap="round" d="M68 120Q82 99 102 108M144 132L173 126"/>
+    <g fill="#FFF5E4">
+      <ellipse cx="87" cy="148" rx="18" ry="25"/>
+      <ellipse cx="155" cy="155" rx="14" ry="16"/>
+    </g>
+    <g fill="#FAB387">
+      <ellipse cx="74" cy="186" rx="13" ry="7"/>
+      <ellipse cx="171" cy="183" rx="13" ry="7"/>
+      <ellipse cx="119" cy="185" rx="9" ry="10"/>
+    </g>
+  </g>
+  <path fill="#FFF5E4" stroke="#30234F" stroke-width="6" stroke-linejoin="round" d="M65 12L74 34L97 39L77 53L79 78L60 62L36 70L45 47L31 28L55 30Z"/>
+  <path fill="#FAB387" d="M65 21L62 44L74 70L60 58L42 65L62 44L39 32L57 34Z"/>
+</svg>

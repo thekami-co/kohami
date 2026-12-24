@@ -53,6 +53,7 @@ impl Kohami {
     }
 
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queued_message = None;
         self.stop_audio();
         self.return_focus = window.focused(cx);
         self.surface = Surface::Search;
@@ -68,6 +69,7 @@ impl Kohami {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.queued_message = None;
         self.stop_audio();
         if self.surface != Surface::Settings {
             self.return_focus = window.focused(cx);
@@ -90,6 +92,9 @@ impl Kohami {
         self.section = section;
         if section == Section::Agent {
             self.load_agent_fields(window, cx);
+        }
+        if section == Section::Models {
+            self.check_ollama(window, cx);
         }
         if section == Section::Memory {
             self.load_memories(window, cx);
@@ -434,6 +439,7 @@ impl Kohami {
     }
 
     pub(super) fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queued_message = None;
         let id = self.page;
         self.panel = Panel::None;
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -457,6 +463,9 @@ impl Kohami {
                 weak.update(cx, |s, cx| {
                     match result {
                         Ok(Some(grant)) => {
+                            if id == s.page {
+                                s.queued_message = None;
+                            }
                             if let Some(view) = s.chats.get_mut(&id)
                                 && let Some(old) = view.folder.replace(Arc::new(grant))
                             {
@@ -480,6 +489,7 @@ impl Kohami {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.queued_message = None;
         let id = self.page;
         self.panel = Panel::None;
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -526,6 +536,7 @@ impl Kohami {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.queued_message = None;
         let id = self.page;
         self.run(
             window,
@@ -554,6 +565,9 @@ impl Kohami {
                         .is_some_and(|setup| setup.step == SetupStep::Agent)
                 {
                     self.agent_avatar = Some(image);
+                    if let Some(setup) = &mut self.onboarding {
+                        setup.displayed_portrait = None;
+                    }
                 }
             }
             Ok(Some(image)) => {
@@ -566,6 +580,9 @@ impl Kohami {
                         view.note =
                             Some("Attach up to four images, with at most 64 MB in total.".into());
                     } else {
+                        if id == self.page {
+                            self.queued_message = None;
+                        }
                         view.attachments.push(image);
                         view.note = None;
                     }
@@ -738,7 +755,6 @@ impl Kohami {
                 self.change_memory(window, cx, move |memory| memory.forget(id, rev))
             }
             Modal::ClearMemory => self.change_memory(window, cx, store::MemoryFile::clear),
-            Modal::InstallModel => self.pull(window, cx),
             Modal::EnableWeb => self.configure_web(true, window, cx),
             Modal::Busy => {
                 self.deferred_send = true;
@@ -793,47 +809,123 @@ impl Kohami {
         );
     }
 
-    pub(super) fn pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn check_ollama(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ollama_install.is_some() || self.ollama_check == OllamaCheck::Checking {
+            return;
+        }
+        if self.ollama.is_err() {
+            self.ollama = Ollama::new().map(Arc::new);
+        }
+        let Ok(ollama) = self.ollama.as_ref().cloned() else {
+            self.ollama_check = OllamaCheck::Unavailable;
+            cx.notify();
+            return;
+        };
+        self.ollama_check = OllamaCheck::Checking;
+        self.run(
+            window,
+            cx,
+            async move {
+                let status = ollama.local_status().await?;
+                let managed = if status == LocalStatus::Installed {
+                    tokio::task::spawn_blocking(install::managed).await??
+                } else {
+                    None
+                };
+                Ok::<_, anyhow::Error>((status, managed))
+            },
+            |s, result, w, c| {
+                if s.saving_before_close || s.closing {
+                    return;
+                }
+                match result {
+                    Ok((LocalStatus::Running, _)) => s.ollama_ready(w, c),
+                    Ok((_, Some(path))) => s.setup_ollama(Some(path), w, c),
+                    Ok((status, None)) => s.ollama_check = OllamaCheck::Checked(status),
+                    Err(_) => s.ollama_check = OllamaCheck::Unavailable,
+                }
+                c.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn ollama_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ollama_check = OllamaCheck::Checked(LocalStatus::Running);
+        self.refresh_models(window, cx);
+        if self.onboarding.is_some()
+            || (self.surface == Surface::Settings && self.section == Section::Models)
+        {
+            self.scan_fits(window, cx);
+        }
+    }
+
+    pub(super) fn setup_ollama(
+        &mut self,
+        managed: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Ok(ollama) = self.ollama.as_ref().cloned() else {
             return;
         };
-        if self.model_install.is_some() {
+        if self.ollama_install.is_some() || self.saving_before_close {
             return;
         }
+        let initial = if managed.is_some() {
+            if self
+                .ollama_child
+                .as_mut()
+                .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_))))
+            {
+                self.ollama_check = OllamaCheck::StartFailed;
+                return;
+            }
+            InstallStage::Starting
+        } else {
+            let Some(bundle) = install::bundle() else {
+                return;
+            };
+            InstallStage::Downloading(0, bundle.bytes)
+        };
         let token = CancellationToken::new();
-        self.model_install = Some(token.clone());
-        self.model_progress = Some("Starting download…".into());
-        let (send, mut recv) = tokio::sync::watch::channel(String::new());
+        self.ollama_install = Some(token.clone());
+        self.ollama_check = OllamaCheck::Installing(initial);
+        let (send, mut recv) = tokio::sync::watch::channel(initial);
         let task = self.runtime.spawn(async move {
-            ollama
-                .pull_small(&token, |status| {
-                    let _ = send.send(status);
-                })
-                .await
+            let path = match managed {
+                Some(path) => path,
+                None => install::install(token.clone(), send.clone()).await?,
+            };
+            send.send_replace(InstallStage::Starting);
+            install::start(&ollama, path, &token).await
         });
         cx.spawn_in(window, async move |weak, cx| {
             while recv.changed().await.is_ok() {
-                let progress = recv.borrow_and_update().clone();
-                let _ = cx.update(|_, cx| {
-                    weak.update(cx, |s, cx| {
-                        s.model_progress = Some(progress);
-                        cx.notify();
-                    })
+                let stage = *recv.borrow_and_update();
+                let _ = weak.update(cx, |s, c| {
+                    s.ollama_check = OllamaCheck::Installing(stage);
+                    c.notify();
                 });
             }
-            let r = task.await;
+            let result = task.await;
             let _ = cx.update(|w, cx| {
-                weak.update(cx, |s, cx| {
-                    s.model_install = None;
-                    s.model_progress = None;
-                    match r {
-                        Ok(Ok(())) => s.refresh_models(w, cx),
-                        Ok(Err(e)) => {
-                            s.show_toast(ToastKind::Error, format!("Download failed: {e}"), cx)
-                        }
-                        Err(e) => s.show_toast(ToastKind::Error, e.to_string(), cx),
+                weak.update(cx, |s, c| {
+                    let cancelled = s
+                        .ollama_install
+                        .take()
+                        .is_some_and(|token| token.is_cancelled());
+                    if cancelled {
+                        s.ollama_check = OllamaCheck::Cancelled;
+                    } else if let Ok(Ok(child)) = result {
+                        s.ollama_child = child;
+                        s.ollama_ready(w, c);
+                    } else if s.ollama_check == OllamaCheck::Installing(InstallStage::Starting) {
+                        s.ollama_check = OllamaCheck::StartFailed;
+                    } else {
+                        s.ollama_check = OllamaCheck::InstallFailed;
                     }
-                    cx.notify();
+                    c.notify();
                 })
             });
         })

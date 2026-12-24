@@ -9,10 +9,20 @@ use gpui_kit::{
     RenderImage, Size, Styled, SvgSize, Window, canvas, ease_in_out, img, point, px, size,
 };
 
+pub(crate) const AVATARS: [&[u8]; 6] = [
+    include_bytes!("../assets/brand/avatars/wink.png"),
+    include_bytes!("../assets/brand/avatars/reader.png"),
+    include_bytes!("../assets/brand/avatars/sleepy.png"),
+    include_bytes!("../assets/brand/avatars/delighted.png"),
+    include_bytes!("../assets/brand/avatars/listener.png"),
+    include_bytes!("../assets/brand/avatars/scout.png"),
+];
+
 #[derive(Clone, Copy, Hash)]
 pub(crate) enum Pleat {
     Curious,
     Focused,
+    Listening,
     Puzzled,
     Relieved,
     Singing,
@@ -23,6 +33,7 @@ impl Pleat {
         match self {
             Self::Curious => include_str!("../assets/brand/pleat-curious.svg"),
             Self::Focused => include_str!("../assets/brand/pleat-focused.svg"),
+            Self::Listening => include_str!("../assets/brand/pleat-listening.svg"),
             Self::Puzzled => include_str!("../assets/brand/pleat-puzzled.svg"),
             Self::Relieved => include_str!("../assets/brand/pleat-relieved.svg"),
             Self::Singing => include_str!("../assets/brand/pleat-singing.svg"),
@@ -224,4 +235,58 @@ fn eye_openness(elapsed: Duration) -> f32 {
 
 pub(crate) fn icon(size: f32) -> impl IntoElement {
     Artwork::Icon.image(size, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_pictures_are_distinct_square_pngs() {
+        let pictures = AVATARS.map(|png| {
+            let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap();
+            assert_eq!((image.width(), image.height()), (256, 256));
+            image.into_rgba8()
+        });
+        for (i, picture) in pictures.iter().enumerate() {
+            assert!(!pictures[..i].contains(picture));
+        }
+    }
+
+    #[test]
+    fn listening_eyes_fit_the_blink_layer() {
+        let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
+        let render = |layer, width, height| {
+            let svg = Artwork::Pleat(Pleat::Listening, layer).svg();
+            let parsed = renderer.parse_svg(svg.as_bytes()).unwrap();
+            let pixels = size(DevicePixels(width), DevicePixels(height));
+            renderer
+                .render_parsed(&parsed, SvgSize::ExactSize(pixels))
+                .unwrap()
+        };
+        let body = render(PleatLayer::Body, 256, 256);
+        let width = EYES.width as usize;
+        let height = EYES.height as usize;
+        let eyes = render(PleatLayer::Eyes, width as i32, height as i32);
+        let mut visible = [false; 2];
+        for (i, pixel) in eyes
+            .as_bytes(0)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if pixel[3] == 0 {
+                continue;
+            }
+            let (x, y) = (i % width, i / width);
+            assert!(x > 0 && x + 1 < width && y > 0 && y + 1 < height);
+            let offset = ((y + EYES.y as usize) * 256 + x + EYES.x as usize) * 4;
+            let face = &body.as_bytes(0).unwrap()[offset..offset + 4];
+            assert_eq!(face[3], 255);
+            visible[usize::from(x >= width / 2)] |= pixel[3] == 255 && pixel != face;
+        }
+        assert_eq!(visible, [true, true]);
+    }
 }

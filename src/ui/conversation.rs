@@ -166,6 +166,7 @@ impl Kohami {
         if text.as_ref() == view.draft {
             return;
         }
+        self.queued_message = None;
         self.revision += 1;
         view.draft = text.to_string();
         view.revision = self.revision;
@@ -209,6 +210,7 @@ impl Kohami {
         let Some(db) = self.db.clone() else {
             return;
         };
+        self.queued_message = None;
         if id != self.page || self.speech.dictating() {
             self.stop_audio();
         }
@@ -249,6 +251,7 @@ impl Kohami {
     }
 
     pub(super) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queued_message = None;
         let Some(db) = self.db.clone() else {
             return;
         };

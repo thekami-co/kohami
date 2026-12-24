@@ -48,6 +48,9 @@ pub struct WriteBinding {
 pub enum WriteKind {
     Create,
     Replace,
+    Move,
+    Delete,
+    CreateFolder,
 }
 
 pub struct WriteReview {
@@ -138,10 +141,10 @@ impl FileGrant {
 
     pub fn list_files(&self, path: &str) -> Result<FileOutput> {
         self.active()?;
+        let path = path.strip_suffix(['/', '\\']).unwrap_or(path);
         let dir = open_dir(&self.0.root, &relative_parts(path)?)?;
         let mut budget = ScanBudget::default();
         let mut lines = Vec::new();
-        let mut scratch = String::new();
         for entry in dir.entries()? {
             if !budget.entry() {
                 break;
@@ -152,16 +155,7 @@ impl FileGrant {
             };
             if metadata.is_dir() {
                 lines.push(format!("{name}/"));
-            } else {
-                if metadata.len() > MAX_FILE_BYTES as u64 {
-                    continue;
-                }
-                if !budget.file(&metadata) {
-                    break;
-                }
-                if !matches!(read_text_into(&dir, &name, &mut scratch), Ok(Some(_))) {
-                    continue;
-                }
+            } else if metadata.nlink() == 1 {
                 lines.push(name);
             }
             if lines.len() > MAX_RESULTS {
@@ -215,6 +209,115 @@ impl FileGrant {
         self.active()?;
         search.output.truncated |= search.budget.exhausted;
         Ok(search.output)
+    }
+
+    pub(crate) fn preview_change(
+        &self,
+        binding: WriteBinding,
+        change: Change,
+    ) -> Result<(PendingChange, WriteReview)> {
+        self.active()?;
+        ensure!(binding.page_id == self.0.page_id, "Wrong chat");
+        let (path, kind, details) = match &change {
+            Change::Folder(path) => (
+                path,
+                WriteKind::CreateFolder,
+                format!("Create folder {path:?}"),
+            ),
+            Change::Move(path, to) => (
+                path,
+                WriteKind::Move,
+                format!("Move {path:?} to {to:?} without replacing any file."),
+            ),
+            Change::Delete(path) => (
+                path,
+                WriteKind::Delete,
+                format!("Permanently delete {path:?}. This cannot be undone."),
+            ),
+        };
+        let (parent, name) = self.parent(path)?;
+        let source = if matches!(change, Change::Folder(_)) {
+            absent(&parent, name)?;
+            None
+        } else {
+            Some(file_state(&parent, name)?)
+        };
+        let destination = if let Change::Move(_, to) = &change {
+            let (dir, name) = self.parent(to)?;
+            absent(&dir, name)?;
+            Some(Identity::of(&dir.dir_metadata()?))
+        } else {
+            None
+        };
+        let review = WriteReview {
+            path: self.path().display().to_string(),
+            kind,
+            diff: details,
+        };
+        Ok((
+            PendingChange {
+                grant: self.0.clone(),
+                binding,
+                change,
+                parent: Identity::of(&parent.dir_metadata()?),
+                source,
+                destination,
+            },
+            review,
+        ))
+    }
+
+    fn parent<'a>(&self, path: &'a str) -> Result<(Dir, &'a str)> {
+        let parts = relative_parts(path)?;
+        let (name, parents) = parts
+            .split_last()
+            .context("Choose a relative path below the folder")?;
+        Ok((open_dir(&self.0.root, parents)?, *name))
+    }
+
+    pub(crate) fn approve_change(
+        &self,
+        binding: WriteBinding,
+        pending: PendingChange,
+    ) -> Result<()> {
+        self.active()?;
+        ensure!(
+            binding == pending.binding && Arc::ptr_eq(&self.0, &pending.grant),
+            "Approval is no longer valid"
+        );
+        let path = match &pending.change {
+            Change::Folder(path) | Change::Delete(path) | Change::Move(path, _) => path,
+        };
+        let (dir, name) = self.parent(path)?;
+        ensure!(
+            Identity::of(&dir.dir_metadata()?) == pending.parent,
+            "Folder changed"
+        );
+        if let Some(state) = pending.source {
+            ensure!(
+                file_state(&dir, name)? == state,
+                "File changed since review"
+            );
+        }
+        self.active()?;
+        match &pending.change {
+            Change::Folder(_) => dir.create_dir(name)?,
+            Change::Delete(_) => dir.remove_file(name)?,
+            Change::Move(_, to) => {
+                let (dest, target) = self.parent(to)?;
+                ensure!(
+                    Some(Identity::of(&dest.dir_metadata()?)) == pending.destination,
+                    "Destination changed"
+                );
+                // Unlike rename, hard_link fails atomically if the destination exists.
+                dir.hard_link(name, &dest, target)
+                    .context("Cannot move across filesystems or overwrite another file")?;
+                dir.remove_file(name).context(
+                    "Destination created but original could not be removed; both names remain",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn preview_write(
@@ -323,6 +426,35 @@ impl FileGrant {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Folder(String),
+    Move(String, String),
+    Delete(String),
+}
+
+pub(crate) struct PendingChange {
+    grant: Arc<Grant>,
+    binding: WriteBinding,
+    change: Change,
+    parent: Identity,
+    source: Option<(Identity, u64, cap_std::time::SystemTime)>,
+    destination: Option<Identity>,
+}
+
+fn file_state(dir: &Dir, name: &str) -> Result<(Identity, u64, cap_std::time::SystemTime)> {
+    let (_, m) = open_regular(dir, name)?.context("File not found")?;
+    Ok((Identity::of(&m), m.len(), m.modified()?))
+}
+
+fn absent(dir: &Dir, name: &str) -> Result<()> {
+    ensure!(
+        matches!(dir.symlink_metadata(name),Err(e) if e.kind()==io::ErrorKind::NotFound),
+        "Destination already exists or is inaccessible"
+    );
+    Ok(())
+}
+
 struct Staging<'a> {
     dir: &'a Dir,
     name: String,
@@ -424,6 +556,10 @@ fn replacement_permissions(permissions: &Permissions) -> Permissions {
 }
 
 fn relative_parts(path: &str) -> Result<Vec<&str>> {
+    let path = path
+        .strip_prefix("./")
+        .or_else(|| path.strip_prefix(".\\"))
+        .unwrap_or(path);
     if path == "." {
         return Ok(Vec::new());
     }
@@ -739,6 +875,37 @@ mod tests {
     };
 
     #[test]
+    fn organizing_large_downloads_never_overwrites_or_deletes_changed_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let grant = FileGrant::open(3, root)?;
+        fs::File::create(root.join("big.zip"))?.set_len(2_000_000)?;
+        assert_eq!(grant.list_files(".")?.text, "big.zip\n");
+        let preview = |change| grant.preview_change(BINDING, change).map(|v| v.0);
+        let folder = preview(Change::Folder("Archives".into()))?;
+        assert!(!root.join("Archives").exists());
+        grant.approve_change(BINDING, folder)?;
+        let dest = "Archives/big.zip";
+        let mv = || preview(Change::Move("big.zip".into(), dest.into()));
+        let first = mv()?;
+        fs::write(root.join(dest), "keep")?;
+        assert!(grant.approve_change(BINDING, first).is_err());
+        assert_eq!(fs::read(root.join(dest))?, b"keep");
+        fs::remove_file(root.join(dest))?;
+        grant.approve_change(BINDING, mv()?)?;
+        assert!(!root.join("big.zip").exists());
+        let delete = || preview(Change::Delete(dest.into()));
+        let old = delete()?;
+        fs::write(root.join(dest), "changed")?;
+        assert!(grant.approve_change(BINDING, old).is_err());
+        assert!(preview(Change::Folder("../escape".into())).is_err());
+        assert!(preview(Change::Delete("Archives".into())).is_err());
+        grant.approve_change(BINDING, delete()?)?;
+        assert!(!root.join(dest).exists());
+        Ok(())
+    }
+
+    #[test]
     fn approval_is_exact_and_bound_to_folder_and_turn() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("note.txt");
@@ -835,7 +1002,9 @@ mod tests {
                 .text
                 .contains("a.*b\\nsecond")
         );
-        assert!(!grant.list_files(".")?.text.contains("binary.txt"));
+        let listing = grant.list_files(".")?.text;
+        assert!(listing.contains("binary.txt"));
+        assert!(!listing.contains(".env.local"));
         let output = grant.read_file("large.txt")?;
         assert!(output.truncated);
         assert_eq!(output.text.len(), MAX_OUTPUT_BYTES);

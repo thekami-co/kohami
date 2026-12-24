@@ -50,6 +50,52 @@ pub(super) enum DictationStatus<'a> {
     Transcribing,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DictationSurface {
+    Composer,
+    Settings,
+    Onboarding,
+}
+
+pub(super) fn voice_section(title: &'static str, action: Option<Button>, p: Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(p.line)
+        .bg(p.surface)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .children(action),
+        )
+}
+
+pub(super) fn progress_bytes(progress: InstallProgress) -> Option<String> {
+    if progress.total > 0 {
+        Some(format!(
+            "{} / {} downloaded",
+            download_size(progress.received),
+            download_size(progress.total),
+        ))
+    } else {
+        (progress.received > 0).then(|| format!("{} downloaded", download_size(progress.received)))
+    }
+}
+
 enum DictationInstall {
     Idle,
     Running {
@@ -78,7 +124,10 @@ pub(super) struct Speech {
 
 impl Speech {
     pub fn new() -> Self {
-        let service = store::data_dir().ok().map(Voice::new);
+        Self::with_service(store::data_dir().ok().map(Voice::new))
+    }
+
+    fn with_service(service: Option<Voice>) -> Self {
         Self {
             service,
             compute: ComputeStatus::default(),
@@ -136,6 +185,13 @@ impl Speech {
 
     pub(super) fn voice_installing(&self) -> bool {
         self.install.is_some()
+    }
+
+    pub(super) fn voice_chosen(&self) -> bool {
+        self.dictation_installing()
+            || self.voice_installing()
+            || self.dictation_ready()
+            || self.local_voice_ready()
     }
 
     pub(super) fn cancel_voice_install(&self) {
@@ -362,16 +418,16 @@ impl Kohami {
                         .take()
                         .is_some_and(|(_, token, _)| token.is_cancelled());
                     if pack == Pack::Supertonic && let Some(setup) = s.onboarding.as_mut() {
-                            if !matches!(result, Ok(Ok(()))) {
-                                setup.voice_offer = s.speech.local_voice_offer();
-                                if !cancelled {
-                                    setup.voice_error = Some(
-                                        "Couldn’t install local voice. Check your connection and free disk space, then retry.",
-                                    );
-                                }
+                        if !matches!(result, Ok(Ok(()))) {
+                            setup.voice_offer = s.speech.local_voice_offer();
+                            if !cancelled {
+                                setup.voice_error = Some(
+                                    "Couldn’t download spoken replies. Check your connection and free space, then retry.",
+                                );
                             }
-                            cx.notify();
-                            return;
+                        }
+                        cx.notify();
+                        return;
                     }
                     match result {
                         Ok(Ok(())) => s.show_toast(

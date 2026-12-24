@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Pleat — Listener</title>
+  <path fill="#FFE59C" d="M0 0H256V256H0Z"/>
+  <g transform="translate(8 6) scale(.91 .94) rotate(-14 128 140)">
+    <path fill="#30234F" d="M19 76Q11 48 37 58L100 80L151 30Q166 16 177 39L193 74L232 60Q258 51 250 78L226 164Q222 176 212 176C212 218 178 244 131 242C82 240 50 214 50 172Q40 170 37 158Z"/>
+    <path fill="#CBA6F7" d="M32 70L131 107L49 156Z M115 87L164 37L199 116Z"/>
+    <path fill="#FAB387" d="M49 156L65 102L131 107Z M164 37L148 98L199 116Z"/>
+    <path fill="#C1FF72" d="M196 87L237 72L217 141Z"/>
+    <path fill="#30234F" d="M49 167C49 119 88 95 129 95C178 95 214 123 214 173L131 217Z"/>
+    <g fill="#FFF5E4">
+      <ellipse cx="109" cy="151" rx="15" ry="22"/>
+      <ellipse cx="177" cy="149" rx="19" ry="27"/>
+    </g>
+    <g fill="#FAB387">
+      <ellipse cx="89" cy="185" rx="14" ry="8"/>
+      <ellipse cx="187" cy="185" rx="14" ry="8"/>
+    </g>
+    <path fill="none" stroke="#FAB387" stroke-width="9" stroke-linecap="round" d="M133 188Q145 200 156 186"/>
+  </g>
+  <path fill="none" stroke="#30234F" stroke-width="7" stroke-linecap="round" d="M223 65Q231 76 223 87M236 56Q254 76 236 96"/>
+</svg>

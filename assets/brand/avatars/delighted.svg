@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Pleat — Delighted</title>
+  <path fill="#B8F2D6" d="M0 0H256V256H0Z"/>
+  <path fill="#30234F" d="M11 63Q3 35 30 45L95 68L146 17Q161 3 172 26L188 61L227 46Q253 37 245 64L221 150Q217 162 207 162C207 204 174 231 127 229C77 228 45 200 45 158Q35 156 32 144Z"/>
+  <path fill="#CBA6F7" d="M24 57L126 93L44 142Z M110 73L159 24L194 102Z"/>
+  <path fill="#FAB387" d="M44 142L60 88L126 93Z M159 24L143 84L194 102Z"/>
+  <path fill="#C1FF72" d="M191 74L232 58L212 127Z"/>
+  <path fill="#30234F" d="M44 153C44 105 83 81 124 81C173 81 209 109 209 159L126 203Z"/>
+  <path fill="none" stroke="#FFF5E4" stroke-width="13" stroke-linecap="round" d="M68 147C73 119 101 120 106 147M147 147C152 119 180 120 185 147"/>
+  <g fill="#FAB387">
+    <ellipse cx="77" cy="171" rx="15" ry="9"/>
+    <ellipse cx="177" cy="171" rx="15" ry="9"/>
+    <path d="M102 170Q101 162 109 164Q127 169 145 164Q153 162 152 170C149 212 106 212 102 170Z"/>
+  </g>
+  <path fill="#FF887F" d="M109 189Q127 172 145 189Q127 214 109 189Z"/>
+</svg>

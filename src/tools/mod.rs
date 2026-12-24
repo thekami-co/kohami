@@ -2,7 +2,7 @@ pub mod files;
 pub mod search;
 pub mod skills;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rig_core::{completion::ToolDefinition, message::ToolName};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ pub struct ToolSet {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToolCall {
     ListFiles { path: String },
+    Change(files::Change),
     ReadFile { path: String },
     SearchFiles { path: String, query: String },
     WriteFile { path: String, content: String },
@@ -57,10 +58,22 @@ macro_rules! tool {
 }
 
 const FILE_SPECS: &[Spec] = &[
+    Spec {
+        name: "file_command",
+        description: "Run one folder command: mkdir DIR, mv FILE DESTINATION_FILE, rm FILE, ls [DIR], cat FILE, grep QUERY [DIR]. Windows aliases: md, move, del, dir, type, findstr. Quote spaces. Relative paths only. Changes require review. No shell or overwrite.",
+        fields: &["command"],
+        decode: |args| {
+            file_command(
+                args.get("command")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("Expected a command"))?,
+            )
+        },
+    },
     tool!(
         list_files,
         ListFiles,
-        "List permitted entries in a folder relative to the chosen folder. Use . for its root.",
+        "List files of any size or type and folders. Use . for the chosen root or a relative subfolder.",
         path
     ),
     tool!(
@@ -171,6 +184,75 @@ impl ToolCall {
     }
 }
 
+pub(crate) fn file_command(command: &str) -> Result<ToolCall> {
+    parse_command(command)?.ok_or_else(|| anyhow::anyhow!("Unknown folder command"))
+}
+
+/// Unknown slash commands belong to chat. Known commands with invalid arguments must fail locally.
+pub(crate) fn parse_command(command: &str) -> Result<Option<ToolCall>> {
+    use files::Change;
+    let (verb, args) = command
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((command.trim(), ""));
+    let verb = match verb.to_ascii_lowercase().as_str() {
+        "ls" | "dir" | "get-childitem" => "ls",
+        "cat" | "type" | "get-content" => "cat",
+        "grep" | "findstr" | "select-string" => "grep",
+        "mkdir" | "md" => "mkdir",
+        "mv" | "move" | "move-item" => "mv",
+        "rm" | "del" | "erase" | "remove-item" => "rm",
+        _ => return Ok(None),
+    };
+    ensure!(
+        command.len() <= 8192 && !command.contains(['\n', '\r', ';', '|', '&', '`', '$']),
+        "Enter one folder command without shell operators"
+    );
+    let mut args = args.trim_start();
+    // Backslashes are literal path separators, never shell escapes. No expansion or subprocess.
+    let mut next = || -> Result<Option<&str>> {
+        let Some(first) = args.chars().next() else {
+            return Ok(None);
+        };
+        let arg;
+        if matches!(first, '\'' | '"') {
+            (arg, args) = args[1..]
+                .split_once(first)
+                .context("Close the quoted path")?;
+            ensure!(
+                args.is_empty() || args.starts_with(char::is_whitespace),
+                "Separate arguments with spaces"
+            );
+        } else {
+            (arg, args) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+        }
+        args = args.trim_start();
+        ensure!(
+            !arg.starts_with('-') && !arg.starts_with('/'),
+            "Use relative paths without command flags"
+        );
+        Ok(Some(arg))
+    };
+    let (a, b) = (next()?, next()?);
+    ensure!(args.is_empty(), "Too many arguments for a folder command");
+    Ok(Some(match (verb, a, b) {
+        ("ls", path, None) => ToolCall::ListFiles {
+            path: path.unwrap_or(".").into(),
+        },
+        ("cat", Some(path), None) => ToolCall::ReadFile { path: path.into() },
+        ("grep", Some(query), path) => ToolCall::SearchFiles {
+            query: query.into(),
+            path: path.unwrap_or(".").into(),
+        },
+        ("mkdir", Some(path), None) => ToolCall::Change(Change::Folder(path.into())),
+        ("mv", Some(from), Some(to)) => ToolCall::Change(Change::Move(from.into(), to.into())),
+        ("rm", Some(path), None) => ToolCall::Change(Change::Delete(path.into())),
+        _ => bail!(
+            "Use ls [folder], cat file, grep query [folder], mkdir folder, mv file destination, or rm file"
+        ),
+    }))
+}
+
 fn memory_id(value: &str) -> Result<i64> {
     let parsed: i64 = value
         .parse()
@@ -189,6 +271,112 @@ pub(crate) fn clip_utf8(text: &str, limit: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_require_folder_access_and_never_run_shell_syntax() {
+        let enabled = ToolSet {
+            files: true,
+            ..Default::default()
+        };
+        let args = json!({"command":"mv 'one file' 'Docs/one file'"});
+        assert!(ToolCall::parse("file_command", args.clone(), ToolSet::default()).is_err());
+        assert_eq!(
+            ToolCall::parse("file_command", args, enabled).unwrap(),
+            ToolCall::Change(files::Change::Move(
+                "one file".into(),
+                "Docs/one file".into()
+            ))
+        );
+        assert!(ToolCall::parse("file_command", json!({}), enabled).is_err());
+        for command in ["rm -rf .", "ls; rm a", "sh script", "cat a | grep secret"] {
+            assert!(file_command(command).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_aliases_and_posix_commands_share_grants_and_approval() -> Result<()> {
+        use files::{FileGrant, WriteBinding};
+        use std::fs;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let grant = FileGrant::open(9, root)?;
+        let binding = WriteBinding {
+            page_id: 9,
+            turn_id: 1,
+            call_id: 1,
+        };
+        let review = |command| {
+            let ToolCall::Change(change) = file_command(command)? else {
+                panic!("expected change")
+            };
+            grant
+                .preview_change(binding, change)
+                .map(|(pending, _)| pending)
+        };
+        fs::create_dir(root.join("Inbox"))?;
+        fs::write(root.join("Inbox/旅行.txt"), "report")?;
+        fs::write(root.join("Inbox旅行.txt"), "different file")?;
+        let ToolCall::ReadFile { path } = file_command(r"TYPE .\Inbox\旅行.txt")? else {
+            panic!()
+        };
+        assert_eq!(grant.read_file(&path)?.text, "report");
+        let create = review(r#"MD "Sorted files""#)?;
+        assert!(!root.join("Sorted files").exists());
+        grant.approve_change(binding, create)?;
+        let move_file = review(r#"Move-Item Inbox\旅行.txt "Sorted files\旅行.txt""#)?;
+        assert!(root.join("Inbox/旅行.txt").exists());
+        grant.approve_change(binding, move_file)?;
+        let ToolCall::ListFiles { path } = file_command(r#"DIR "Sorted files\""#)? else {
+            panic!()
+        };
+        assert_eq!(grant.list_files(&path)?.text, "旅行.txt\n");
+        assert_eq!(
+            file_command("findstr report Inbox")?,
+            file_command("grep report Inbox")?
+        );
+        assert_eq!(
+            file_command(r#"Get-Content "Sorted files/旅行.txt""#)?,
+            file_command("cat 'Sorted files/旅行.txt'")?
+        );
+        let delete = review(r#"del "Sorted files\旅行.txt""#)?;
+        assert!(root.join("Sorted files/旅行.txt").exists());
+        grant.revoke();
+        assert!(grant.approve_change(binding, delete).is_err());
+        assert_eq!(fs::read(root.join("Sorted files/旅行.txt"))?, b"report");
+        assert_eq!(fs::read(root.join("Inbox旅行.txt"))?, b"different file");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_paths_cannot_escape_or_turn_into_switches() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let grant = files::FileGrant::open(3, temp.path())?;
+        for command in [
+            r"dir C:\Windows",
+            r"dir \\host\share",
+            r"dir ..\outside",
+            r"dir \\?\C:\Windows",
+            r"dir .\..\outside",
+        ] {
+            let ToolCall::ListFiles { path } = file_command(command)? else {
+                panic!()
+            };
+            assert!(grant.list_files(&path).is_err(), "{command}");
+        }
+        for command in [
+            "del /q",
+            "dir /s",
+            "move a b c",
+            "del \"not closed",
+            "del \"a\"b",
+            "dir & del secret",
+            "Remove-Item -Recurse folder",
+        ] {
+            assert!(file_command(command).is_err(), "{command}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn model_cannot_smuggle_arguments_or_call_disabled_tools() {

@@ -15,6 +15,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
+const MODEL_COPY: (&str, &str) = (
+    "Choose your models",
+    "Pick one or more. You can keep chatting while they download.",
+);
 const CHAT_WIDTH: f32 = 720.;
 const CHAT_TEXT_SIZE: f32 = 16.;
 
@@ -978,76 +982,273 @@ impl Kohami {
             })
     }
 
-    fn model_status(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        if self.current_model().is_some() && self.model_progress.is_none() {
-            return None;
-        }
-        let status = row()
-            .justify_between()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.line)
-            .bg(p.surface)
-            .px_3()
-            .py_2();
-        if let Some(progress) = &self.model_progress {
-            return Some(status.child(sub(progress.clone(), p)).child(
-                label("cancel-model", "Cancel").on_click(cx.listener(|s, _, _, c| {
-                    if let Some(x) = &s.model_install {
-                        x.cancel();
-                    }
-                    c.notify();
-                })),
+    fn pull_status(&self) -> Option<String> {
+        let active = self.downloads.active.as_ref()?;
+        let mut text = format!("{} · {}", active.candidate.tag(), active.progress.status);
+        if let Some((done, total)) = active.progress.bytes {
+            text.push_str(&format!(
+                " · Layer {} / {}",
+                download_size(done),
+                download_size(total)
             ));
         }
-        if self.refreshing {
-            return Some(status.child(sub("Checking local models…", p)));
+        if !self.downloads.waiting.is_empty() {
+            text.push_str(&format!(" · {} queued", self.downloads.waiting.len()));
         }
-        if let Some(error) = &self.model_error {
-            return Some(
-                status
-                    .child(col().flex_1().min_w_0().child(sub(error.clone(), p)))
-                    .child(
-                        label("ollama-install", "Install Ollama")
-                            .on_click(|_, _, cx| cx.open_url("https://ollama.com/download")),
-                    )
-                    .child(
-                        label("retry-models", "Retry")
-                            .on_click(cx.listener(|s, _, w, c| s.refresh_models(w, c))),
-                    ),
-            );
-        }
+        Some(text)
+    }
+
+    fn model_status(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let (text, action) = if let Some(text) = self.pull_status() {
+            (text, "Manage")
+        } else if let OllamaCheck::Installing(stage) = self.ollama_check {
+            (
+                match stage {
+                    InstallStage::Downloading(d, t) => {
+                        format!("Downloading Ollama · {}%", d * 100 / t)
+                    }
+                    InstallStage::Starting => "Starting Ollama…".into(),
+                    _ => "Installing Ollama…".into(),
+                },
+                "Manage",
+            )
+        } else if !self.downloads.failed.is_empty() {
+            ("A model download needs attention.".into(), "Manage")
+        } else if self.current_model().is_some() {
+            return None;
+        } else if self.refreshing {
+            return Some(sub("Checking local models…", p));
+        } else {
+            ("No local model selected.".into(), "Find a model")
+        };
         Some(
-            status
-                .child(sub("No compatible local model is installed.", p))
+            row()
+                .justify_between()
+                .px_2()
+                .child(clipped(text).text_size(px(13.)).text_color(p.muted))
                 .child(
-                    label("install-small", "Install Qwen3 1.7B").on_click(
-                        cx.listener(|s, _, w, c| s.open_modal(Modal::InstallModel, w, c)),
-                    ),
+                    label("manage-models", action)
+                        .on_click(cx.listener(|s, _, w, c| s.open_settings(Section::Models, w, c))),
                 ),
         )
     }
 
-    fn render_models(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        card(p)
-            .p_3()
-            .gap_2()
-            .child(
+    fn model_suggestions(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        use gpui_kit::component::live_region::LiveRegion;
+        let mut body = col().gap_3().child(
+            row()
+                .flex_wrap()
+                .children(Purpose::ALL.map(|purpose| {
+                    let selected = self.purpose == purpose;
+                    label(purpose.label(), purpose.label())
+                        .selected(selected)
+                        .aria_selected(selected)
+                        .custom(option_style(p.accent, cx).active(p.selected))
+                        .h(px(32.))
+                        .on_click(cx.listener(move |s, _, _, c| {
+                            s.purpose = purpose;
+                            c.notify();
+                        }))
+                }))
+                .child(
+                    label("refresh-model-list", "Refresh")
+                        .icon(Icon::empty().path("icons/refresh-cw.svg"))
+                        .disabled(self.refreshing || matches!(self.fit_scan, FitScan::Checking))
+                        .on_click(cx.listener(|s, _, w, c| {
+                            s.fit_scan = FitScan::Idle;
+                            s.check_ollama(w, c);
+                        })),
+                ),
+        );
+        let mut shown = Vec::new();
+        let status = if self.refreshing {
+            Some("Checking local models…")
+        } else if self.model_error.is_some() {
+            Some("Couldn’t read all local models. Check Ollama and refresh.")
+        } else {
+            match &self.fit_scan {
+                FitScan::Idle | FitScan::Checking => Some("Checking this PC…"),
+                FitScan::Failed => Some("Couldn’t check this PC."),
+                FitScan::Ready(list) => {
+                    let mut rows = card(p).p_1();
+                    for candidate in list.iter().filter(|c| c.purpose() == self.purpose) {
+                        let tag = candidate.tag();
+                        let local = self.models.iter().find(|m| m.name == tag);
+                        if local.is_some_and(|m| !candidate.matches_installed(m.vision))
+                            || self.downloads.busy(tag)
+                            || self.downloads.failed.iter().any(|(f, _)| f.tag() == tag)
+                        {
+                            continue;
+                        }
+                        let selected = if local.is_some() {
+                            self.current_model().is_some_and(|m| m.name == tag)
+                        } else {
+                            self.selected_downloads.contains(candidate)
+                        };
+                        let action = if local.is_some() {
+                            if selected { "Selected" } else { "Use" }
+                        } else if selected {
+                            "Added"
+                        } else {
+                            "Add"
+                        };
+                        let detail = format!(
+                            "{}{}",
+                            if shown.is_empty() {
+                                "Recommended · "
+                            } else {
+                                ""
+                            },
+                            if local.is_some() {
+                                "Installed".into()
+                            } else {
+                                format!("About {}", download_size(candidate.estimated_bytes()))
+                            }
+                        );
+                        shown.push(tag);
+                        let choice = candidate.clone();
+                        let ready = local.is_some();
+                        rows = rows.child(
+                            menu_row(SharedString::from(format!("suggest-{tag}")), p.accent, cx)
+                                .selected(selected)
+                                .aria_selected(selected)
+                                .accessibility_label(format!("{action} {tag}, {detail}"))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .child(
+                                            col()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .whitespace_normal()
+                                                .child(tag.to_owned())
+                                                .child(sub(detail, p)),
+                                        )
+                                        .child(action)
+                                        .child(selection_mark(selected, p)),
+                                )
+                                .on_click(cx.listener(move |s, _, w, c| {
+                                    if ready {
+                                        s.select_model(choice.tag().into(), w, c);
+                                    } else if let Some(i) =
+                                        s.selected_downloads.iter().position(|v| v == &choice)
+                                    {
+                                        s.selected_downloads.remove(i);
+                                    } else {
+                                        s.selected_downloads.push(choice.clone());
+                                    }
+                                    c.notify();
+                                })),
+                        );
+                    }
+                    if shown.is_empty() {
+                        Some("No good match right now. Try another purpose or free up memory.")
+                    } else {
+                        body = body.child(rows);
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(status) = status {
+            body = body.child(LiveRegion::new("model-fit", status).text_color(p.muted));
+        }
+        if self.can_download() {
+            body = body
+                .child(
+                    row()
+                        .flex_wrap()
+                        .children(self.selected_downloads.iter().map(|candidate| {
+                            let tag = candidate.tag().to_owned();
+                            label(
+                                SharedString::from(format!("remove-{tag}")),
+                                format!("{tag} · Remove"),
+                            )
+                            .on_click(cx.listener(
+                                move |s, _, _, c| {
+                                    s.selected_downloads.retain(|v| v.tag() != tag);
+                                    c.notify();
+                                },
+                            ))
+                        })),
+                )
+                .child(sub("From Ollama. Downloads continue in chat.", p));
+            if self.onboarding.is_none() {
+                body = body.child(
+                    row().child(
+                        Button::new("download-selected")
+                            .label(self.download_label())
+                            .primary()
+                            .on_click(cx.listener(|s, _, w, c| s.download_selected(w, c))),
+                    ),
+                );
+            }
+        }
+        if let Some(progress) = self.pull_status() {
+            body = body.child(
                 row()
-                    .justify_between()
+                    .child(col().flex_1().min_w_0().child(sub(progress, p)))
                     .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Local models"),
+                        label("cancel-model", "Cancel").on_click(cx.listener(|s, _, _, _| {
+                            if let Some(a) = &s.downloads.active {
+                                a.cancel.cancel();
+                            }
+                        })),
+                    ),
+            );
+        }
+        for candidate in &self.downloads.waiting {
+            let tag = candidate.tag().to_owned();
+            body = body.child(row().justify_between().child(tag.clone()).child(
+                label(SharedString::from(format!("dequeue-{tag}")), "Remove").on_click(
+                    cx.listener(move |s, _, _, c| {
+                        s.downloads.waiting.retain(|v| v.tag() != tag);
+                        c.notify();
+                    }),
+                ),
+            ));
+        }
+        for (candidate, error) in &self.downloads.failed {
+            let choice = candidate.clone();
+            body = body.child(
+                row()
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(sub(error.clone(), p).text_color(p.danger)),
                     )
                     .child(
-                        label("refresh-model-list", "Refresh")
-                            .icon(Icon::empty().path("icons/refresh-cw.svg"))
-                            .disabled(self.refreshing || self.ollama.is_err())
-                            .on_click(cx.listener(|s, _, w, c| s.refresh_models(w, c))),
+                        label(
+                            SharedString::from(format!("retry-{}", candidate.tag())),
+                            "Retry",
+                        )
+                        .on_click(cx.listener(move |s, _, w, c| {
+                            s.downloads.enqueue(choice.clone(), &s.models);
+                            s.start_next_pull(w, c);
+                        })),
                     ),
-            )
-            .child(self.model_rows("", p, cx))
+            );
+        }
+        if let Some(tag) = &self.model_selection.intended
+            && self.model_selection.pending == 0
+        {
+            let tag = tag.clone();
+            body = body.child(
+                label("retry-selection", format!("Retry saving {tag}"))
+                    .on_click(cx.listener(move |s, _, w, c| s.select_model(tag.clone(), w, c))),
+            );
+        }
+        if self
+            .models
+            .iter()
+            .any(|m| !shown.contains(&m.name.as_str()))
+        {
+            body = body
+                .child(sub("On this computer", p))
+                .child(self.model_rows("", &shown, p, cx));
+        }
+        body
     }
 
     fn render_model_dropdown(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -1082,12 +1283,12 @@ impl Kohami {
                             .px_2()
                             .py_1()
                     } else {
-                        self.model_rows(&value.trim().to_ascii_lowercase(), p, cx)
+                        self.model_rows(&value.trim().to_ascii_lowercase(), &[], p, cx)
                     }),
             )
     }
 
-    fn model_rows(&self, query: &str, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn model_rows(&self, query: &str, exclude: &[&str], p: Palette, cx: &mut Context<Self>) -> Div {
         if self.models.is_empty() {
             return sub("No local models installed", p).px_2().py_1();
         }
@@ -1095,6 +1296,7 @@ impl Kohami {
         let mut models = self
             .models
             .iter()
+            .filter(|model| !exclude.contains(&model.name.as_str()))
             .filter(|model| query.is_empty() || model.name.to_ascii_lowercase().contains(query))
             .peekable();
         if models.peek().is_none() {
@@ -1120,7 +1322,7 @@ impl Kohami {
                         )
                         .child(selection_mark(checked, p)),
                 )
-                .on_click(cx.listener(move |s, _, w, c| s.select_model(Some(name.clone()), w, c)))
+                .on_click(cx.listener(move |s, _, w, c| s.select_model(name.clone(), w, c)))
         }))
     }
 }
