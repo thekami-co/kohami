@@ -4628,6 +4628,7 @@ dependencies = [
  "vocal-model",
  "webrtc-vad",
  "wgpu",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "zeroize",
  "zip 4.6.1",

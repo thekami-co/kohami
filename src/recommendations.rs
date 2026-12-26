@@ -8,6 +8,9 @@ use llmfit_core::{
 
 use crate::ollama::valid_pull_tag;
 
+#[cfg(windows)]
+mod windows_hardware;
+
 const CONTEXT: u32 = 4096;
 const MIN_TPS: f64 = 8.0;
 const PER_PURPOSE: usize = 3;
@@ -68,7 +71,12 @@ impl Candidate {
 }
 
 pub(crate) fn detect() -> Result<Vec<Candidate>> {
-    evaluate(&SystemSpecs::detect())
+    // llmfit's Windows probe launches PowerShell and vendor CLIs with visible consoles.
+    #[cfg(windows)]
+    let system = windows_hardware::detect();
+    #[cfg(not(windows))]
+    let system = SystemSpecs::detect();
+    evaluate(&system)
 }
 
 fn evaluate(system: &SystemSpecs) -> Result<Vec<Candidate>> {
